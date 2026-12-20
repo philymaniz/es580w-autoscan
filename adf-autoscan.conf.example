@@ -1,0 +1,44 @@
+# /etc/default/adf-autoscan - settings of adf-autoscan (KEY=value; a missing key keeps its default).
+# Every key is explained in README.md "Settings". The installer never overwrites this file.
+USB_ID=04b8:017f
+DPI=600
+QUALITY=100
+MODE=color
+SIDES=duplex
+# colour correction in the scanner: scanner (its own defaults) or own (README.md "Colour")
+COLOR_TABLES=scanner
+
+# Every side is kept at its full size by default. BLANK=drop (leave out sides that look blank) and
+# TRIM=yes (cut white space below short pages) are guesses that can lose a faint or tiny mark: read
+# README.md "Safe defaults" before you turn them on.
+BLANK=keep
+TRIM=no
+# a mark counts as content when it is this many grey levels darker than the paper (lower = fainter)
+BLANK_CONTRAST=30
+# edge strip (mm) the blank test ignores, for the scanner's shadows along the paper edges
+BLANK_MARGIN_MM=3
+
+WORKDIR=/var/local/adf-autoscan
+LOCK_FILE=/var/local/adf-autoscan/scan.lock
+
+# Where a finished PDF goes: a folder the service may write to (install.sh makes this one; another
+# folder needs a drop-in, see README.md "Where the PDFs go"), or a command that gets the PDF path as
+# its last argument (split like a shell command line; it must copy or move the PDF away, and exit 0
+# only when the PDF was accepted).
+OUTPUT_DIR=/var/local/adf-autoscan/out
+OUTPUT_CMD=
+# seconds OUTPUT_CMD may run before it is stopped (0 = no limit)
+OUTPUT_CMD_TIMEOUT=900
+
+# free space (MB) to keep in WORKDIR: no new scan below it, a running scan stops below half of it
+MIN_FREE_MB=500
+# stacks waiting for their PDF before the next stack waits in the feeder
+MAX_PENDING=2
+# days to keep the sides of a failed scan (0 = for ever)
+KEEP_FAILED_DAYS=7
+# days to keep the scanner's original sides after delivery, in WORKDIR/kept (0 = not kept)
+KEEP_ORIGINALS_DAYS=0
+
+POLL=5
+SETTLE=4
+HEARTBEAT=1800

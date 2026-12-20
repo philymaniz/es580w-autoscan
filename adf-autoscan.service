@@ -1,0 +1,32 @@
+[Unit]
+Description=adf-autoscan: scan each stack put into the scanner's feeder (USB)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/adf-autoscan run
+User=adfscan
+Group=scanner
+Restart=always
+RestartSec=10
+# on stop the stack being scanned and the PDFs queued are still finished; a long stack on a
+# Raspberry Pi Zero can take many minutes
+TimeoutStopSec=30min
+ProtectSystem=strict
+ReadWritePaths=/var/local/adf-autoscan
+# a site adds its output folder (and groups) in a drop-in: systemctl edit adf-autoscan
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# scans are personal documents: files the service makes are not readable by other users
+UMask=0027
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

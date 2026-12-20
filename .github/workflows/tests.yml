@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: jpegtran
+        run: sudo apt-get update -q && sudo apt-get install -y -q libjpeg-turbo-progs
+      - name: Pillow
+        run: python -m pip install pillow
+      - name: Run the tests (no scanner needed)
+        run: python -m unittest discover -s tests -t . -v
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: shellcheck install.sh
+        run: shellcheck install.sh

@@ -1,0 +1,43 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 philymaniz
+# adf-autoscan: scan a stack as soon as it is put into the feeder of an Epson ESC/I-2 sheet-fed
+# scanner on USB, at full resolution, keeping the scanner's own JPEG data unchanged, into one PDF.
+#
+# Purpose:  Paper-triggered USB scanning for the Epson ES-580W: a probe for the feeder sensor, a
+#           native ESC/I-2 scan that stores each side exactly as the scanner sends it (no re-compression
+#           on the host), a streaming PDF writer, and the daemon that ties them together.
+# Usage:    adf-autoscan probe [-v]          paper in the feeder? (exit 0 paper, 1 empty, 2 cover open,
+#                                            3 busy or not found, 4 protocol error)
+#           adf-autoscan scan [--simplex] [--gray] [--dpi N] [--quality Q] [--keep-blank|--drop-blank]
+#                        [--no-output] [name]
+#                                            scan the feeder now
+#           adf-autoscan finish [--dpi N] [--keep-blank] [--drop-blank] [--redeliver] FOLDER [name]
+#                                            make and deliver the PDF of a folder scanned but not delivered
+#           adf-autoscan jobs                list the work folders that wait for someone
+#           adf-autoscan run                 the daemon: poll the feeder, scan each stack put in
+#           adf-autoscan --version | -h | --help
+# Options:  see the usage lines; defaults come from /etc/default/adf-autoscan (README.md "Settings")
+# Examples: adf-autoscan probe -v; adf-autoscan scan --keep-blank receipts
+# Runs on:  Linux with python3-usb (pyusb) and python3-pil; as root or a member of the group that owns
+#           the scanner's USB device (installer: group scanner)
+# Changes:  yes  one PDF per stack, handed to OUTPUT_CMD or written into OUTPUT_DIR; work files in WORKDIR
+# Undo:     the PDFs are new files; the program never replaces or deletes an existing PDF
+# Verify:   journal/syslog tag adf-autoscan: "level=ok kind=scan ..." per stack
+# Docs:     README.md
+#
+# This file only finds the adf_autoscan package (next to it in a checkout, in /usr/local/lib/adf-autoscan
+# when installed) and starts its command line; the program is in adf_autoscan/ (see its __init__.py).
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for lib in (HERE, "/usr/local/lib/adf-autoscan"):
+    if os.path.isdir(os.path.join(lib, "adf_autoscan")):
+        sys.path.insert(0, lib)
+        break
+
+from adf_autoscan.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
