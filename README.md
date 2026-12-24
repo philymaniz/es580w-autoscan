@@ -417,6 +417,10 @@ small RAM disk (Raspberry Pi OS: 64 MB or so), point them at the SD card:
 A change is only proven when real stacks have gone through as well: `docs/hardware-test.md` is the
 list to work through on a real scanner.
 
+## Related Projects
+
+- [epson2paperless](https://github.com/mtheuma/epson2paperless) - Network-based scanning for Epson devices with optional Paperless-ngx integration. Worth checking out if you'd prefer to scan over Wi-Fi or Ethernet instead of USB.
+
 ## License
 
 Copyright (C) 2026 philymaniz.
