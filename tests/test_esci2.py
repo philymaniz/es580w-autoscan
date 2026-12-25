@@ -164,6 +164,10 @@ class Scan(unittest.TestCase):
     def test_empty_feeder(self):
         self.expect_error("empty", sheets=[])
 
+    def test_feeder_empty_in_the_middle_of_a_side(self):
+        """That is not the end of the stack: a sheet went in and did not arrive whole."""
+        self.expect_error("protocol", sheets=[(FRONT1, BACK1)], cut_at=(0, b"ADF PE  "))
+
     def test_parameters_refused(self):
         self.expect_error("protocol", sheets=[(FRONT1,)], para_reply=b"#parFAIL")
 
@@ -172,6 +176,11 @@ class Scan(unittest.TestCase):
 
     def test_usb_device_in_use(self):
         self.expect_error("busy", sheets=[(FRONT1,)], claimable=False)
+
+    def test_the_error_of_the_scan_is_the_one_reported(self):
+        """Not the one of saying goodbye to a scanner that is gone by then."""
+        for gone_at in ((b"FIN ", 1), ("release", 1)):
+            self.expect_error("jam", sheets=[(FRONT1,)], fail_at=(0, b"ADF PJ  "), gone_at=gone_at)
 
 
 class Probe(unittest.TestCase):

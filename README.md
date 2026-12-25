@@ -107,6 +107,15 @@ second or two, and put the whole stack back in (while it waits, the service look
 second and logs `kind=wait result=cleared` when it has seen it empty). The sides scanned before the
 failure are kept (below).
 
+A restart of the service does not end this wait. The service also waits after a power cut in the
+middle of a scan, and after a scan started by hand that failed part way (`kind=wait
+reason=interrupted`); the empty file `WORKDIR/.feeding` is what tells it. If you do want just the
+rest that is still in the feeder, run `adf-autoscan scan`.
+
+When a scan failed before the first sheet moved (the cover was open, the scanner was switched off or
+in use at that moment), leave the stack where it is: the service tries again by itself
+(`kind=retry`).
+
 ## Commands
 
     adf-autoscan probe [-v]      paper in the feeder? exit 0 paper, 1 empty, 2 cover open, 3 busy/absent, 4 error
@@ -233,8 +242,11 @@ command's exit status but never its arguments, so a token in them does not end u
 Logs go to syslog / the journal with tag `adf-autoscan`, one `key=value` line per event: `kind=start`
 (with `version=` and `color_tables=`), `kind=scan` (one per stack: `result=ok` with `file=`, `sides=`, `blank_dropped=`,
 `trimmed=`, `pages=`, `bytes=`; or `result=failed` with the reason and the work folder), `kind=state`,
-`kind=wait`, `kind=hold`, `kind=recover`, `kind=prune`, `kind=cleanup`, and `kind=alive` every
-`HEARTBEAT` seconds.
+`kind=wait`, `kind=retry`, `kind=hold`, `kind=recover`, `kind=prune`, `kind=cleanup`, and
+`kind=alive` every `HEARTBEAT` seconds. Four warnings name a problem that did not stop a stack:
+`kind=release` (the scanner was gone right after the last sheet), `kind=sync` and `kind=manifest`
+(the disk refused a write; look at the disk), and `kind=look` (the blank test and the trim could not
+read some sides, because they are damaged or Pillow is missing; they are in the PDF as they are).
 
 ## Storage
 
@@ -271,8 +283,8 @@ shows `pending=` (stacks waiting), `hold=` and `free_mb=`.
 
 Every stack gets a work folder `WORKDIR/scan-<date>-<time>-<random>/` with its sides (`s0001A.jpg`,
 `s0001B.jpg`, ...), a lock file and `job.json`: the stack's settings (resolution, quality, colour,
-duplex, blank and trim settings, name), the sides that were scanned completely, the program version
-and the state. It holds no paths, and nothing about the output or its command.
+duplex, blank and trim settings, name), the sides that were scanned completely and their sizes, the
+program version and the state. It holds no paths, and nothing about the output or its command.
 
 | State | Meaning | What happens |
 |---|---|---|
@@ -297,6 +309,11 @@ name override them. It only uses sides that are complete. It refuses a stack tha
 that is being worked on right now (the service is finishing it), and one whose delivery may have
 worked (`delivering`, `deliver-uncertain`): check the output first, then use `--redeliver` if the PDF
 is not there.
+
+**A power cut** can only take what was still in memory: the stack being scanned at that moment, and
+stacks waiting in the queue. Before the PDF of a stack is made, its sides are written through to the
+disk (`fsync`), and so are the PDF and its name before the sides are removed. `finish` leaves out a
+side that came back empty or cut short, and names it.
 
 **What gets deleted, and when.** The service and `finish` delete a work folder only when all of
 this holds: it is a folder (not a symlink) directly in `WORKDIR` or `WORKDIR/kept`, its name is a

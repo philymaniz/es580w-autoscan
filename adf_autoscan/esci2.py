@@ -47,11 +47,13 @@ AREA_WIDTH, AREA_HEIGHT = 850, 1550
 
 class ScanError(Exception):
     """kind: empty, jam, cover, double-feed, scanner, busy, absent, protocol (and, from the code
-    around a scan: usage, space, deliver, deliver-uncertain)."""
+    around a scan: usage, space, deliver, deliver-uncertain).
+    fed: False when it is certain that no sheet has moved: the stack is still as it was put in."""
 
-    def __init__(self, kind, text):
+    def __init__(self, kind, text, fed=True):
         super().__init__(text)
         self.kind = kind
+        self.fed = fed
 
 
 def tokens(data):
@@ -161,7 +163,8 @@ def _ids(usb_id):
 class Scanner:
     """`with Scanner("04b8:017f") as s: s.scan(...)`: takes the scanner on enter, lets it go on exit.
 
-    `completed` lists the sides that are whole on disk, also after a failure."""
+    `completed` lists the sides that are whole on disk, also after a failure. `feeding` is False
+    until the scanner has been told to pull the paper in."""
 
     def __init__(self, usb_id, color_tables="scanner"):
         self.usb_id = usb_id
@@ -169,6 +172,7 @@ class Scanner:
         self.dev = None
         self.claimed = False
         self.locked = False
+        self.feeding = False
         self.completed = []
 
     # -- taking and letting go --
@@ -195,24 +199,27 @@ class Scanner:
 
     def __exit__(self, *exc):
         try:
-            if self.locked:
-                self.locked = False
-                self._exchange(b"FIN ")
+            try:
+                if self.locked:
+                    self.locked = False
+                    self._exchange(b"FIN ")
+            finally:
+                self._release()
         except Exception:
-            if exc[0] is None:
+            if exc[0] is None:          # otherwise the error that ended the scan is the one to report
                 raise
-        finally:
-            self._release()
         return False
 
     def _release(self):
         if self.dev is None:
             return
         core, util = _usb()
-        if self.claimed:
-            self.claimed = False
-            util.release_interface(self.dev, INTERFACE)
-        util.dispose_resources(self.dev)
+        try:
+            if self.claimed:
+                self.claimed = False
+                util.release_interface(self.dev, INTERFACE)
+        finally:
+            util.dispose_resources(self.dev)
 
     # -- one request and its reply --
     def _exchange(self, name, payload=b"", limit=BUFFER, timeout=TIMEOUT):
@@ -254,6 +261,7 @@ class Scanner:
         answer = dict(found).get("par", "").strip()
         if answer != "OK":
             raise ScanError("protocol", "scanner refused the scan parameters (par %s)" % (answer or "missing"))
+        self.feeding = True         # before the request: when it fails, nobody knows how far it got
         found, _ = self._exchange(b"TRDT")
         problem = _error_token(found)
         if problem is not None:
@@ -267,9 +275,11 @@ class Scanner:
                 values = dict((name.lower(), value) for name, value in found)
                 if "err" in values:
                     error = error_from(values["err"])
-                    if error.kind == "empty" and not open_sides:
-                        break                           # the feeder ran out: the stack is done
-                    raise error
+                    if error.kind != "empty":
+                        raise error
+                    if open_sides:
+                        raise ScanError("protocol", "feeder empty in the middle of a side")
+                    break                               # the feeder ran out: the stack is done
                 kind = values.get("typ", "")
                 if kind not in ("IMGA", "IMGB"):
                     raise ScanError("protocol", "image block without a side (typ %r)" % kind)

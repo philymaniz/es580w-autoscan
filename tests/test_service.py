@@ -6,12 +6,15 @@ overwriting, recovery, the feeder watch with its holds, the service, the command
 No Pillow needed: the sides are tiny JPEG files with only a header (fakeusb.tiny_jpeg), which is
 all the default settings (BLANK=keep, TRIM=no) ever read. tests/test_blank.py decodes real pages."""
 import errno
+import fcntl
 import io
 import os
 import re
 import shutil
 import shlex
 import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -181,10 +184,10 @@ class Quiet(unittest.TestCase):
 
     def failed_scan(self, fail_at=(1, b"ADF PJ  ")):
         """A jam on the second sheet: returns the work folder it leaves (first sheet's sides in it)."""
-        before = set(os.listdir(self.work)) if os.path.isdir(self.work) else set()
+        before = set(self.folders())
         with self.assertRaises(esci2.ScanError):
             self.scan(sheets(2), fail_at=fail_at)
-        folder, = set(os.listdir(self.work)) - before
+        folder, = set(self.folders()) - before
         return os.path.join(self.work, folder)
 
     def scanned_job(self, count=1):
@@ -194,8 +197,13 @@ class Quiet(unittest.TestCase):
         job.release()
         return job.folder
 
+    def folders(self):
+        """The names of the work folders."""
+        names = os.listdir(self.work) if os.path.isdir(self.work) else []
+        return sorted(name for name in names if name.startswith("scan-"))
+
     def only_folder(self):
-        folder, = os.listdir(self.work)
+        folder, = self.folders()
         return os.path.join(self.work, folder)
 
     def delivered(self):
@@ -259,11 +267,43 @@ class Stack(Quiet):
         self.assertIn("s0002A.jpg.partial", os.listdir(folder))
         self.assertEqual(jobs.read_manifest(folder)["sides"], ["s0001A.jpg", "s0001B.jpg"])
 
+    def test_scanner_gone_after_the_last_side_loses_nothing(self):
+        """Switched off or unplugged right after the last sheet: the goodbye fails, but every side
+        is on disk and the stack is as good as any other."""
+        for gone_at in ((b"FIN ", 1), ("release", 1)):
+            self.lines.clear()
+            name, _, sides, kept = self.scan(sheets(2), gone_at=gone_at)
+            self.assertEqual((sides, kept, self.pdf_pages(name)), (4, 4, 4), gone_at)
+            self.assertEqual(os.listdir(self.work), [], gone_at)
+            self.assertEqual([line.split(" text=")[0] for _, line in self.lines][0],
+                             "kind=release result=failed", gone_at)
+            self.assertIn("kind=scan result=ok", self.lines[-1][1])
+
     def test_failure_before_the_first_side_leaves_nothing(self):
         with self.assertRaises(esci2.ScanError):
             self.scan(sheets(1), fail_at=(0, b"ADF PJ  "))
-        self.assertEqual(os.listdir(self.work), [])
+        self.assertEqual(self.folders(), [])
         self.assertIn("sides_kept=0", self.lines[-1][1])
+
+    def test_feeder_empty_in_the_middle_of_a_sheet_is_a_failure(self):
+        """The sheet went through and is not stored: that must not pass for an empty feeder, which
+        is neither logged nor waited for."""
+        for count, kept in ((1, 0), (2, 2)):
+            with self.assertRaises(esci2.ScanError) as caught:
+                self.scan(sheets(count), cut_at=(count - 1, b"ADF PE  "))
+            self.assertEqual(caught.exception.kind, "protocol")
+            self.assertIn("kind=scan result=failed reason=protocol text='feeder empty in the middle of a side' "
+                          "sides_kept=%d" % kept, self.lines[-1][1])
+
+    def test_a_side_that_cannot_be_looked_at_is_kept(self):
+        """Pillow is missing, or cannot decode a side (these have only a header): the blank test and the
+        trim are extras, and no reason to keep a whole stack from being delivered."""
+        for conf in ({"BLANK": "drop"}, {"TRIM": "yes"}, {"BLANK": "drop", "TRIM": "yes"}):
+            self.lines.clear()
+            name, _, sides, kept = self.scan(sheets(2), conf=dict(self.conf, **conf))
+            self.assertEqual((sides, kept, self.pdf_pages(name)), (4, 4, 4))
+            self.assertEqual([level for level, _ in self.lines], ["warn", "ok"])      # one warning, not four
+            self.assertRegex(self.lines[0][1], r"^kind=look result=failed id=\S+ sides=4 text=.*s0001A\.jpg: ")
 
     def test_empty_feeder_leaves_nothing(self):
         with self.assertRaises(esci2.ScanError) as caught:
@@ -448,11 +488,72 @@ class Space(Quiet):
         self.assertEqual(self.lines[-1][0], "crit")
         self.assertTrue(os.path.exists(os.path.join(folder, "s0001A.jpg")))
 
+    def test_work_folder_full_leaves_no_half_pdf(self):
+        """The half file would keep the last of the space, for as long as the stack waits."""
+        def write_pdf(path, files, dpi):
+            with open(path, "wb") as f:
+                f.write(b"%PDF-1.4 as far as it got")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        for conf, opts in ((dict(self.conf, OUTPUT_CMD="true"), {}), (self.conf, {"output": False})):
+            shutil.rmtree(self.work, ignore_errors=True)
+            with mock.patch.object(stack, "write_pdf", write_pdf), self.assertRaises(Exception) as caught:
+                self.scan(sheets(1), conf=conf, opts=opts)
+            folder = self.only_folder()
+            self.assertEqual(sorted(os.listdir(folder)), ["job.json", "job.lock", "s0001A.jpg", "s0001B.jpg"])
+            self.assertEqual(jobs.read_manifest(folder)["state"], "finish-failed")
+            self.assertEqual(getattr(caught.exception, "kind", None), "space")
+
     def test_output_dir_too_small_is_seen_before_writing(self):
         folder = self.scanned_job()
         with mock.patch.object(jobs, "free_mb", return_value=0), self.assertRaises(esci2.ScanError):
             stack.finish_folder(self.conf, folder)
         self.assertEqual(self.delivered(), [])
+
+
+class NoManifest(Quiet):
+    """The disk refuses the manifest (full, or gone read-only) at the worst moments. What was
+    scanned is still delivered or named, and nobody is locked out of the folder."""
+
+    def refuse(self, state, code=errno.ENOSPC):
+        """Job.save fails for this state, as it does on a full disk."""
+        real = jobs.Job.save
+
+        def save(job, **changes):
+            job.data.update(changes)
+            if job.data["state"] == state:
+                raise OSError(code, os.strerror(code))
+            real(job)
+        p = mock.patch.object(jobs.Job, "save", save)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_after_a_complete_scan_the_stack_is_delivered(self):
+        self.refuse("scanned", errno.EROFS)
+        name, _, sides, kept = self.scan(sheets(2))
+        self.assertEqual((sides, kept, self.pdf_pages(name)), (4, 4, 4))
+        self.assertEqual(os.listdir(self.work), [])
+        self.assertIn("kind=manifest result=failed text='[Errno 30] Read-only file system' workdir=", self.lines[0][1])
+
+    def test_after_a_failed_scan_the_folder_is_named_and_usable(self):
+        self.refuse("scan-failed")
+        with self.assertRaises(esci2.ScanError) as caught:
+            self.scan(sheets(2), fail_at=(1, b"ADF PJ  "))
+        self.assertEqual(caught.exception.kind, "jam")             # the reason of the scan, not of the disk
+        folder = self.only_folder()
+        self.assertIn("reason=jam text='paper jam' sides_kept=2 workdir=" + folder, self.lines[-1][1])
+        self.assertFalse(jobs.in_use(folder))
+        _, _, sides, _, _ = stack.finish_folder(self.conf, folder)
+        self.assertEqual(sides, 2)
+
+    def test_before_a_scan_nothing_is_left_behind(self):
+        self.refuse("scanning")
+        os.mkdir(self.work)
+        before = len(os.listdir("/proc/self/fd"))
+        with self.assertRaises(esci2.ScanError) as caught:
+            self.scan(sheets(1))
+        self.assertEqual(caught.exception.kind, "space")
+        self.assertEqual(os.listdir(self.work), [])
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)      # its lock is let go
 
 
 class OutputCommand(Quiet):
@@ -727,6 +828,105 @@ class Recovery(Quiet):
         self.assertIn("s0002A.jpg", note)
 
 
+class PowerCut(Quiet):
+    """What is on the disk itself when the power goes off. Until it is synced, a file that was
+    written can come back empty or cut short, and a new or changed name can be gone."""
+
+    def setUp(self):
+        super().setUp()
+        self.events = []            # the names synced, and what else a test adds
+        real_pdf, real_link = stack.write_pdf, os.link
+
+        def fsync(fd):
+            self.events.append(os.path.basename(os.readlink("/proc/self/fd/%d" % fd)))
+
+        def write_pdf(*args):
+            self.events.append("(pdf)")
+            real_pdf(*args)
+
+        def link(src, dst):
+            self.events.append("(link)")
+            real_link(src, dst)
+        for target, new in (("os.fsync", fsync), ("os.link", link), ("adf_autoscan.stack.write_pdf", write_pdf)):
+            p = mock.patch(target, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def scan_only(self, side=J()):
+        fakeusb.install(fakeusb.FakeScanner(sheets=[(side, side), (side, side)]))
+        return stack.scan_sheets(self.conf, {})
+
+    def test_sides_are_on_the_disk_before_the_pdf_is_made(self):
+        job = self.scan_only()
+        self.assertNotIn("s0001A.jpg", self.events)              # the next stack never waits for the disk
+        stack.finish(self.conf, job)
+        before = self.events[:self.events.index("(pdf)")]
+        for name in ("s0001A.jpg", "s0001B.jpg", "s0002A.jpg", "s0002B.jpg", os.path.basename(job.folder), "work"):
+            self.assertIn(name, before)
+
+    def test_the_removal_of_the_feeding_mark_is_on_the_disk(self):
+        """Otherwise a power cut brings it back, and the service holds a whole new stack."""
+        os.makedirs(self.work)
+        jobs.mark_feeding(self.work)
+        self.assertTrue(jobs.clear_feeding(self.work))
+        self.assertEqual(self.events, ["work"])
+
+    def test_sides_of_a_failed_scan_are_on_the_disk_too(self):
+        self.failed_scan()
+        self.assertIn("s0001A.jpg", self.events)
+        self.assertIn("s0001B.jpg", self.events)
+
+    def test_an_unsynced_side_does_not_stop_the_pdf(self):
+        job = self.scan_only()
+        with mock.patch("os.fsync", side_effect=[OSError(errno.EIO, "I/O error")] + [None] * 50):
+            stack.finish(self.conf, job)
+        self.assertEqual(self.pdf_pages(self.delivered()[0]), 4)
+        self.assertIn("kind=sync result=failed", self.lines[0][1])
+
+    def test_a_command_starts_only_when_that_is_on_record(self):
+        """The new state is a rename, and that needs a sync of its own. Without it the manifest says
+        'scanned' after a power cut, and the PDF is delivered a second time."""
+        def command(conf, pdf):
+            self.assertEqual(jobs.read_manifest(job.folder)["state"], "delivering")
+            self.assertEqual(self.events[-2:], ["job.json.tmp", os.path.basename(job.folder)])
+            return "deliver"
+        job = self.scan_only()
+        with mock.patch.object(stack, "_run_output_cmd", command):
+            stack.finish(dict(self.conf, OUTPUT_CMD="deliver"), job)
+
+    def test_the_name_in_output_dir_is_on_the_disk_before_the_sides_go(self):
+        job = self.scan_only()
+        real = jobs.remove_folder
+
+        def remove_folder(*args):
+            self.assertEqual(self.events[-2:], ["(link)", "out"])
+            real(*args)
+        with mock.patch.object(jobs, "remove_folder", remove_folder):
+            stack.finish(self.conf, job)
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_sides_cut_short_are_left_out_and_named(self):
+        side = J()[:-2] + b"\0" * 500 + J()[-2:]                  # room for a cut after the header
+        for size in (0, 300):
+            job = self.scan_only(side)
+            job.release()
+            os.truncate(os.path.join(job.folder, "s0002A.jpg"), size)
+            os.remove(os.path.join(job.folder, "s0002B.jpg"))
+            name, _, sides, kept, note = stack.finish_folder(self.conf, job.folder)
+            self.assertEqual((sides, kept, self.pdf_pages(name)), (2, 2, 2), size)
+            self.assertEqual(note, "incomplete sides not used: s0002A.jpg s0002B.jpg", size)
+
+    def test_a_stack_with_no_whole_side_left_is_refused_and_kept(self):
+        job = self.scan_only()
+        job.release()
+        for name in job.data["sides"]:
+            os.truncate(os.path.join(job.folder, name), 0)
+        with self.assertRaises(esci2.ScanError) as caught:
+            stack.finish_folder(self.conf, job.folder)
+        self.assertIn("no complete scanned sides", str(caught.exception))
+        self.assertEqual(jobs.read_manifest(job.folder)["state"], "scanned")
+
+
 class Prune(Quiet):
     def make_failed(self, age_days):
         folder = self.failed_scan()
@@ -931,6 +1131,349 @@ class Watch(Quiet):
         with mock.patch.object(jobs, "free_mb", return_value=900):
             w.check()
         self.assertEqual(self.scans, 1)
+
+
+    def test_taking_the_paper_out_counts_while_the_disk_is_low(self):
+        """A scan stopped for space holds for both reasons. Whoever takes the stack out, makes room
+        and puts it back in has done what the log asks for."""
+        feeder, free = [self.PAPER], [700]
+        w = self.watcher(iter(lambda: feeder[0], None), scan_result=esci2.ScanError("space", "scan stopped"))
+        w.conf = dict(self.conf, MIN_FREE_MB="500")
+        with mock.patch.object(jobs, "free_mb", lambda path: free[0]):
+            w.check()
+            self.assertEqual((self.scans, w.wait_empty), (1, True))
+            free[0], feeder[0] = 100, self.EMPTY
+            w.check()
+            free[0], feeder[0] = 900, self.PAPER
+            w.check()
+        self.assertEqual(self.scans, 2)
+
+
+class NothingFed(Quiet):
+    """The scan fails between the look at the feeder and the first sheet. The stack is as it was put
+    in: it is scanned when the reason is gone, and nobody has to take it out first."""
+
+    def watcher(self, device):
+        fakeusb.install(device)
+        return daemon.Watcher(self.conf, sleep=lambda seconds: None)
+
+    def assert_scanned(self, watcher, pages=4):
+        watcher.check()
+        self.assertEqual([self.pdf_pages(name) for name in self.delivered()], [pages])
+        self.assertEqual(os.listdir(self.work), [])
+        self.assertNotIn("kind=wait", " ".join(text for _, text in self.lines))
+
+    def test_another_program_had_the_scanner_for_a_moment(self):
+        w = self.watcher(fakeusb.FakeScanner(sheets=sheets(2), claimable=[True, True, False]))
+        w.check()                                               # two looks, then the scan is refused
+        self.assertEqual(self.delivered(), [])
+        self.assert_scanned(w)
+        self.assertIn("kind=scan result=failed reason=busy", self.lines[0][1])
+        self.assertIn("kind=retry reason=busy", self.lines[1][1])
+
+    def test_the_cover_was_open_for_a_moment(self):
+        w = self.watcher(fakeusb.FakeScanner(sheets=sheets(2), status=[b"", b"", b"#ERRADF OPN ", b"#ERRADF OPN "]))
+        w.check()
+        w.check()                                               # still open
+        last = self.lines[-1][1]
+        self.assert_scanned(w)
+        self.assertIn("kind=state state=cover-open", last)
+
+    def test_the_scanner_was_switched_off_and_on(self):
+        for gone_at in (("claim", 3), (b"STAT", 3), (b"PARA", 1)):
+            shutil.rmtree(self.out)
+            os.mkdir(self.out)
+            w = self.watcher(fakeusb.FakeScanner(sheets=sheets(2), gone_at=gone_at))
+            w.check()
+            w.check()
+            last = self.lines[-1][1]
+            fakeusb.install(fakeusb.FakeScanner(sheets=sheets(2)))
+            self.assert_scanned(w)
+            self.assertIn("kind=state state=absent", last, gone_at)
+
+    def test_gone_once_a_sheet_may_have_moved_is_a_failed_scan(self):
+        w = self.watcher(fakeusb.FakeScanner(sheets=sheets(2), gone_at=(b"TRDT", 1)))
+        w.check()
+        self.assertTrue(w.wait_empty)
+
+    def test_not_for_ever(self):
+        """A scanner that says 'paper' and then refuses every scan is not tried again and again."""
+        w = self.watcher(fakeusb.FakeScanner(sheets=sheets(2), claimable=[True, True, False] * 3))
+        for waiting in (False, False, True):
+            w.check()
+            self.assertEqual(w.wait_empty, waiting)
+        self.assertIn("kind=wait reason=busy", self.lines[-1][1])
+
+
+class HalfFed(Quiet):
+    """A scan stopped part way leaves the rest of its stack in the feeder. Scanned like that, the rest
+    is delivered as a document that looks complete and has its first pages missing."""
+
+    JAM = (1, b"ADF PJ  ")
+    # a scan by another process, dead at its third side: a power cut, or the kernel out of memory
+    CUT_OFF = """if True:
+        import os, signal, sys
+        from adf_autoscan import config, jobs, stack
+        from tests import fakeusb
+        asked = []
+
+        def free_mb(path):              # asked at the start, and then before each side
+            asked.append(path)
+            if len(asked) == 4:
+                os.kill(os.getpid(), signal.SIGKILL)
+            return 1000
+        jobs.free_mb = free_mb
+        side = fakeusb.tiny_jpeg()
+        fakeusb.install(fakeusb.FakeScanner(sheets=[(side, side)] * 4))
+        stack.scan_sheets(dict(config.DEFAULTS, WORKDIR=sys.argv[1], MIN_FREE_MB="1"), {})
+        """
+
+    def service(self, **conf):
+        """The watcher of a service that has just been started."""
+        return daemon.Watcher(dict(self.conf, **conf), sleep=lambda seconds: None)
+
+    def jammed(self):
+        """A scanner after a jam in sheet 2 of 4: two sheets are still in the feeder."""
+        device = fakeusb.FakeScanner(sheets=sheets(4), fail_at=self.JAM)
+        fakeusb.install(device)
+        return device
+
+    def assert_waits(self, service, device):
+        """The service scans nothing of what is left in the feeder of `device`, and then the whole
+        stack, once that has been taken out and put back in."""
+        fakeusb.install(device)
+        device.fail_at = None
+        service.check()
+        service.check()
+        self.assertEqual((len(device.sheets), self.delivered()), (2, []))
+        self.assertEqual([t for _, t in self.lines if t.startswith("kind=wait")][-1].split(" text=")[0],
+                         "kind=wait reason=interrupted")
+        self.assertIn("waiting_for_empty=yes", service.alive_line())
+        fakeusb.install(fakeusb.FakeScanner())
+        service.check()
+        self.assert_scans_the_whole_stack(service)
+
+    def assert_scans_the_whole_stack(self, service):
+        fakeusb.install(fakeusb.FakeScanner(sheets=sheets(4)))
+        service.check()
+        self.assertEqual([self.pdf_pages(name) for name in self.delivered()], [8])
+
+    def test_a_restart_after_a_jam(self):
+        device = self.jammed()
+        service = self.service()
+        service.check()
+        self.assertTrue(service.wait_empty)
+        self.assert_waits(self.service(), device)
+
+    def test_a_scan_cut_off_by_a_power_cut(self):
+        done = subprocess.run([sys.executable, "-c", self.CUT_OFF, self.work], cwd=ROOT)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        self.assertEqual(jobs.read_manifest(self.only_folder())["state"], "scanning")
+        self.assert_waits(self.service(), fakeusb.FakeScanner(sheets=sheets(2)))
+
+    def test_a_jam_in_a_scan_by_hand(self):
+        service = self.service()
+        fakeusb.install(fakeusb.FakeScanner())
+        service.check()
+        device = self.jammed()
+        with self.assertRaises(esci2.ScanError):
+            stack.scan_stack(self.conf, {})
+        self.assert_waits(service, device)
+
+    def test_taken_out_before_the_service_is_back(self):
+        """Nothing to wait for, whatever else the service holds for when it starts."""
+        for free in (1000, 100):
+            shutil.rmtree(self.out)
+            os.mkdir(self.out)
+            self.jammed()
+            self.service().check()
+            service = self.service(MIN_FREE_MB="500")
+            fakeusb.install(fakeusb.FakeScanner())
+            self.lines.clear()
+            with mock.patch.object(jobs, "free_mb", lambda path: free):
+                service.check()
+            self.assertNotIn("kind=wait", " ".join(text for _, text in self.lines))
+            with mock.patch.object(jobs, "free_mb", lambda path: 1000):
+                self.assert_scans_the_whole_stack(service)
+
+    def test_the_rest_can_be_scanned_by_hand(self):
+        device = self.jammed()
+        service = self.service()
+        service.check()
+        device.fail_at = None
+        stack.scan_stack(self.conf, {})                          # somebody wants just that
+        service.check()
+        self.assertFalse(service.wait_empty)
+        self.assertEqual([self.pdf_pages(name) for name in self.delivered()], [4])
+
+    def test_a_mark_that_cannot_be_removed_does_not_stop_the_service(self):
+        os.makedirs(os.path.join(self.work, jobs.FEEDING))       # a folder, which unlink refuses
+        service = self.service()
+        fakeusb.install(fakeusb.FakeScanner())
+        for _ in range(3):
+            service.check()
+        self.assertEqual([t.split(" text=")[0] for _, t in self.lines if "kind=wait" in t],
+                         ["kind=wait result=failed"])            # said once, not at every look
+        self.assert_scans_the_whole_stack(service)
+
+    def test_a_refused_scan_by_hand_changes_nothing(self):
+        device = self.jammed()
+        self.service().check()
+        device.claimable = False
+        with self.assertRaises(esci2.ScanError):
+            stack.scan_stack(self.conf, {})
+        device.claimable = True
+        self.assert_waits(self.service(), device)
+
+
+class BrokenOff(Quiet):
+    """A scan broken off somewhere: what is kept, whether the next stack is held, and that the lock
+    shared with other programs is free again."""
+
+    def service(self, **conf):
+        return daemon.Watcher(dict(self.conf, **conf), sleep=lambda seconds: None)
+
+    def marked(self):
+        return os.path.lexists(os.path.join(self.work, jobs.FEEDING))
+
+    def logged(self):
+        return "\n".join(text for _, text in self.lines)
+
+    def take_the_lock(self):
+        """As another program does: refused at once while somebody else has it."""
+        fd = os.open(self.conf["LOCK_FILE"], os.O_WRONLY | os.O_CREAT, 0o660)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+    def test_usb_lost_mid_stack_keeps_whole_sides_and_holds_across_a_restart(self):
+        fakeusb.install(fakeusb.FakeScanner(sheets=sheets(4), gone_at=(b"IMG ", 8), block=10))
+        service = self.service()
+        service.check()
+        self.assertTrue(service.wait_empty)
+        self.assertTrue(self.marked())
+        self.assertEqual(self.delivered(), [])
+        folder = self.only_folder()
+        data = jobs.read_manifest(folder)
+        self.assertEqual(data["state"], "scan-failed")
+        names = sorted(os.listdir(folder))
+        for name in data["sides"]:                              # nothing that is not whole is listed
+            self.assertEqual(os.path.getsize(os.path.join(folder, name)), data["side_bytes"][name])
+        self.assertTrue(data["sides"] or any(name.endswith(".partial") for name in names), names)
+        self.assertFalse(jobs.in_use(folder))
+        # the scanner is back, the rest of the stack still in the feeder, the service restarted
+        rest = fakeusb.FakeScanner(sheets=sheets(2))
+        fakeusb.install(rest)
+        service = self.service()
+        service.check()
+        service.check()
+        self.assertEqual((len(rest.sheets), self.delivered()), (2, []))
+        self.assertIn("kind=wait reason=interrupted", self.logged())
+
+    def test_usb_lost_before_the_first_whole_side_leaves_no_folder_but_holds(self):
+        fakeusb.install(fakeusb.FakeScanner(sheets=sheets(4), gone_at=(b"IMG ", 1), block=10))
+        service = self.service()
+        service.check()
+        self.assertTrue(service.wait_empty)
+        self.assertTrue(self.marked())
+        self.assertEqual(self.folders(), [])
+
+    def test_the_kept_sides_are_finished_while_the_service_waits(self):
+        device = fakeusb.FakeScanner(sheets=sheets(4), fail_at=(2, b"ADF PJ  "))
+        fakeusb.install(device)
+        service = self.service()
+        service.check()
+        self.assertTrue(service.wait_empty)
+        self.assertTrue(self.marked())
+        stack.finish_folder(self.conf, self.only_folder())
+        self.assertEqual([self.pdf_pages(name) for name in self.delivered()], [4])
+        self.assertTrue(self.marked())                          # finishing does not end the wait
+        device.fail_at = None
+        service.check()
+        self.assertEqual(len(device.sheets), 1)                 # what is left is not scanned
+
+    def test_disk_full_in_the_middle_of_a_side(self):
+        fakeusb.install(fakeusb.FakeScanner(sheets=sheets(3), block=10))
+        written = []
+
+        class Full:
+            def __init__(self, f):
+                self.f = f
+
+            def write(self, data):
+                written.append(len(data))
+                if len(written) > 8:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return self.f.write(data)
+
+            def close(self):
+                self.f.close()
+
+        def full_disk(path, mode="r", *args, **kwargs):
+            f = open(path, mode, *args, **kwargs)
+            return Full(f) if mode == "wb" and str(path).endswith(".jpg") else f
+        service = self.service()
+        with mock.patch.object(esci2, "open", full_disk, create=True):
+            service.check()
+        self.assertTrue(service.wait_empty)
+        self.assertTrue(self.marked())
+        self.assertIn("reason=space", self.logged())
+        folder = self.only_folder()
+        data = jobs.read_manifest(folder)
+        self.assertEqual(data["state"], "scan-failed")
+        for name in data["sides"]:
+            self.assertEqual(os.path.getsize(os.path.join(folder, name)), len(J()))
+        self.assertTrue(any(name.endswith(".partial") for name in os.listdir(folder)))
+
+    def test_a_mark_alone_holds_even_a_whole_stack(self):
+        """A scan killed between the mark and the first sheet: nobody can tell, so it waits."""
+        os.makedirs(self.work)
+        jobs.mark_feeding(self.work)
+        device = fakeusb.FakeScanner(sheets=sheets(2))
+        fakeusb.install(device)
+        service = self.service()
+        service.check()
+        self.assertEqual((len(device.sheets), service.wait_empty), (2, True))
+
+    def test_another_program_has_the_lock_while_marked_and_low_on_space(self):
+        os.makedirs(self.work)
+        jobs.mark_feeding(self.work)
+        device = fakeusb.FakeScanner(sheets=sheets(2))
+        fakeusb.install(device)
+        fd = os.open(self.conf["LOCK_FILE"], os.O_WRONLY | os.O_CREAT, 0o660)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            for free in (1000, 1):
+                service = self.service(MIN_FREE_MB="500")
+                with mock.patch.object(jobs, "free_mb", lambda path: free):
+                    service.check()
+                self.assertEqual(device.requests, [])           # the scanner is not touched
+                self.assertTrue(self.marked())
+        finally:
+            os.close(fd)
+        self.service().check()
+        self.take_the_lock()                                    # not kept between two looks
+        self.assertEqual(len(device.sheets), 2)
+
+    def test_the_lock_is_free_after_every_kind_of_failed_scan(self):
+        for fake in (dict(fail_at=(1, b"ADF PJ  ")), dict(gone_at=(b"IMG ", 2)), dict(gone_at=(b"TRDT", 1)),
+                     dict(claimable=[True, True, False]), dict(gone_at=("release", 3))):
+            shutil.rmtree(self.work, ignore_errors=True)
+            fakeusb.install(fakeusb.FakeScanner(sheets=sheets(2), **fake))
+            self.service().check()
+            self.take_the_lock()
+            for name in self.folders():
+                self.assertFalse(jobs.in_use(os.path.join(self.work, name)), fake)
+
+    def test_gone_at_the_goodbye_delivers_and_does_not_hold(self):
+        fakeusb.install(fakeusb.FakeScanner(sheets=sheets(2), gone_at=(b"FIN ", 3)))
+        service = self.service()
+        service.check()
+        self.assertEqual([self.pdf_pages(name) for name in self.delivered()], [4])
+        self.assertFalse(self.marked())
+        self.assertFalse(service.wait_empty)
+        self.assertIn("kind=release result=failed", self.logged())
 
 
 class Background(Quiet):

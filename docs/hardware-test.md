@@ -27,8 +27,9 @@ Prepare: a fresh install (`sudo sh install.sh`) with the default settings, `OUTP
 ## Faults
 
 7. **Jam**: make a sheet jam (a folded corner). `kind=scan result=failed` names the work folder;
-   the service waits for an empty feeder (`kind=wait`). Take the paper out: `result=cleared`. Then
-   `adf-autoscan finish <folder>` gives a PDF of the sides scanned before the jam.
+   the service waits for an empty feeder (`kind=wait`), also after a restart
+   (`reason=interrupted`). Take the paper out: `result=cleared`. Then `adf-autoscan finish <folder>`
+   gives a PDF of the sides scanned before the jam.
 8. **Double feed**: two sheets stuck together. Same as above, with `reason=double-feed`.
 9. **Cover open** during polling: `kind=state state=cover-open`, no scan; closing it returns to
    `empty`.
@@ -37,7 +38,8 @@ Prepare: a fresh install (`sudo sh install.sh`) with the default settings, `OUTP
 11. **Service restart during a scan** (`sudo systemctl restart adf-autoscan` while sheets go
     through): the restart waits for the stack, its PDF is delivered, then the service starts again.
 12. **Power off during a scan** (pull the Pi's power): after start, `kind=recover` lists the folder
-    as `scanning`; `finish` makes a PDF of its complete sides.
+    as `scanning`; `finish` makes a PDF of its complete sides. The sheets still in the feeder are not
+    scanned (`kind=wait reason=interrupted`) until all of them have been taken out once.
 
 ## Delivery
 

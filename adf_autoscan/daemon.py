@@ -15,6 +15,9 @@ from .lock import Busy, scan_lock
 from . import stack
 
 HOLD_POLL = 1.0         # seconds between looks at the feeder while holding after a failed scan
+# a scan that failed for one of these reasons before a sheet moved is tried again, up to TRIES times
+# in a row with "paper" in between; a scanner that refuses more often than that needs somebody
+PASSING, TRIES = ("busy", "absent", "cover", "space"), 3
 
 STATE_NAMES = {esci2.PAPER: "paper", esci2.EMPTY: "empty", esci2.COVER_OPEN: "cover-open",
                esci2.ABSENT: "absent", esci2.ERROR: "error"}
@@ -87,6 +90,9 @@ class Watcher:
     is looked at again at once, so the next stack can follow without a pause.
     After a failed scan (a jam, a double feed) the watcher holds: it scans nothing until it has
     seen the feeder empty once, so the rest of a half-fed stack is not scanned as a new document.
+    That also counts for a scan before the last start and for one by hand: jobs.FEEDING tells.
+    A scan that failed before the first sheet moved (the cover was open, the scanner was switched
+    off or in use for a moment) needs none of that: the same stack is tried again at the next poll.
     While holding, the feeder is looked at every HOLD_POLL seconds instead of every POLL: somebody
     who takes a jammed stack out and puts it straight back leaves the feeder empty only briefly."""
 
@@ -98,6 +104,8 @@ class Watcher:
         self.settle = float(conf["SETTLE"])
         self.state = None               # the last state logged
         self.wait_empty = False         # holding after a failed scan
+        self.stuck_mark = False         # jobs.FEEDING cannot be removed: no longer asked
+        self.refused = 0                # scans in a row that failed before the first sheet moved
         self.held = None                # why no new stack is scanned now: queue-full, low-space, or None
 
     def hold_reason(self):
@@ -132,44 +140,69 @@ class Watcher:
             self.held = reason
         return reason is not None
 
+    def _half_fed(self):
+        """True when the feeder may hold the rest of a stack whose scan did not get to its end. While
+        another program is scanning, this is true as well: only the scanner lock tells the two apart."""
+        return self.wait_empty or (not self.stuck_mark and jobs.is_feeding(self.conf["WORKDIR"]))
+
+    def _seen_empty(self):
+        """The feeder is empty: what goes in next is a new stack."""
+        if self._half_fed():
+            self.stuck_mark = not jobs.clear_feeding(self.conf["WORKDIR"])
+        if self.wait_empty:
+            self.wait_empty = False
+            log("info", "kind=wait result=cleared text='feeder seen empty, scanning again'")
+
     def check(self):
         """Look at the feeder once; scan if there is a stack. Logs a line when the state changes."""
-        if self._hold():
-            return
+        if self._hold() and not self._half_fed():
+            return                              # (waiting for an empty feeder, it has to be looked at)
         try:
             with scan_lock(self.conf["LOCK_FILE"]):
                 state, text = esci2.probe(self.conf)
+                if state == esci2.PAPER and not self.wait_empty and self._half_fed():
+                    self.wait_empty = True
+                    log("warn", "kind=wait reason=interrupted text='the last scan stopped part way, this may be the "
+                        "rest of its stack' todo='take all paper out, then put the whole stack in'")
                 while state == esci2.PAPER and not self.wait_empty:
                     self.sleep(self.settle)
                     state, text = esci2.probe(self.conf)
                     if state != esci2.PAPER:
                         break                                   # taken out again
-                    self._scan()
-                    if self._hold():
-                        break                                   # the lock is let go while holding
+                    if not self._scan() or self._hold():
+                        break                                   # the lock is let go meanwhile
                     state, text = esci2.probe(self.conf)        # the next stack may be in already
+                if state == esci2.EMPTY:
+                    self._seen_empty()
         except Busy:
             state, text = None, "busy"          # another program is scanning
-        if state == esci2.EMPTY and self.wait_empty:
-            self.wait_empty = False
-            log("info", "kind=wait result=cleared text='feeder seen empty, scanning again'")
+        if state not in (esci2.PAPER, None):
+            self.refused = 0
         if state is not None and state != self.state:
             log("info" if state in (esci2.PAPER, esci2.EMPTY) else "warn", "kind=state state=%s text=%s"
                 % (STATE_NAMES[state], shlex.quote(text)))
             self.state = state
 
     def _scan(self):
+        """Scan the stack in the feeder. False when it is still in there and is to be tried again."""
         try:
             self.finish(stack.scan_sheets(self.conf, {}))
+            self.refused = 0
         except ScanError as e:
-            if e.kind != "empty":               # empty: the stack was taken out again
-                self.wait_empty = True
-                log("warn", "kind=wait reason=%s text=%s todo='take all paper out, then put the stack back in'"
-                    % (e.kind, shlex.quote(str(e))))
+            if e.kind == "empty":               # the stack was taken out again
+                return True
+            if not e.fed and e.kind in PASSING and self.refused + 1 < TRIES:
+                self.refused += 1
+                log("info", "kind=retry reason=%s text='no sheet has moved, the stack is tried again'" % e.kind)
+                return False
+            self.wait_empty = True
+            log("warn", "kind=wait reason=%s text=%s todo='take all paper out, then put the stack back in'"
+                % (e.kind, shlex.quote(str(e))))
         except Exception as e:                  # the service must survive anything a scan throws
             self.wait_empty = True
             log("crit", "kind=scan result=failed reason=exception text=%s todo='take all paper out, then put the "
                 "stack back in'" % shlex.quote(repr(e)))
+        return True
 
     def poll_seconds(self, poll):
         """How long to wait before the next check."""

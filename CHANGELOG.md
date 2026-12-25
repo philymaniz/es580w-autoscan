@@ -5,9 +5,50 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version itself is written in one place only:
 `adf_autoscan/__init__.py` (`adf-autoscan --version`).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-25
 
-## [0.2.0] - not yet released
+### Fixed
+
+- A scanner switched off or unplugged right after the last sheet failed the whole stack: every side
+  was stored, but the goodbye to the scanner ended in a USB error, so no PDF was made and the sides
+  were removed as a failed scan after `KEEP_FAILED_DAYS`. The PDF is now made
+  (`kind=release result=failed` in the log). An error in the goodbye also no longer hides the error
+  that ended a scan, such as a jam.
+- "Feeder empty" from the scanner in the middle of a side passed for "nothing to scan": the sheet had
+  gone through, but nothing was logged and the service did not wait for an empty feeder. It is now a
+  failed scan like any other.
+- A power cut in the minutes after a scan could take the whole stack, because nothing made the system
+  write the sides to the disk: they came back empty or cut short, `finish` failed on an empty one for
+  good, and it put a cut one into the PDF without a word. The sides are now synced before the PDF is
+  made (in the background, the next stack does not wait for it), their sizes are in the manifest
+  (`side_bytes`), and `finish` leaves out and names a side that is not whole.
+- After a power cut the manifest could be older than what had been done, so a PDF already handed to
+  `OUTPUT_CMD` could be delivered a second time, and a PDF in `OUTPUT_DIR` could lose its name after
+  the sides were removed. Both are now synced in that order.
+- When the disk refused the manifest (full, or gone read-only) at the end of a scan, a stack that was
+  scanned completely got no PDF, or a failed one no log line with its folder, and `finish` said the
+  folder was in use until the service was restarted. The PDF is now made all the same, the folder is
+  always named, and the lock is let go. A disk that is full before a scan leaves no empty work
+  folder behind and is reported as `reason=space`.
+- A scan that failed before the first sheet moved (the cover opened, the scanner switched off, or
+  another program using it for a moment, right after the paper went in) made the service wait for an
+  empty feeder: the stack lay there, untouched, until somebody took it out and put it back. It is
+  now tried again at the next poll (`kind=retry`), at most three times in a row.
+- After a scan stopped for lack of space, taking the stack out did not count while the disk was still
+  low, so the stack put back in was not scanned when there was room again.
+- The rest of a half-fed stack could still be scanned as a new document, delivered without its first
+  pages: after a restart of the service or a power cut, and after a jam in an `adf-autoscan scan` by
+  hand. The empty file `WORKDIR/.feeding` now marks a stack that did not get to its end, and the
+  service waits for an empty feeder in all of these cases. **A restart no longer ends that wait**:
+  take the paper out, or scan the rest on purpose with `adf-autoscan scan`.
+- With `OUTPUT_CMD` (or `--no-output`), a disk that filled up while the PDF was written kept the half
+  PDF in the work folder, and with it the last of the space. It is removed, and the reason is
+  `space`, as with `OUTPUT_DIR`.
+- With `BLANK=drop` or `TRIM=yes`, one side that Pillow could not decode kept the whole stack from
+  being delivered, and `finish` failed on it again each time; so did a missing Pillow. Such a side
+  now goes into the PDF as it is (`kind=look result=failed` in the log).
+
+## [0.2.0] - 2026-12-20
 
 ### Changed
 
@@ -38,9 +79,9 @@ All notable changes to this project are written down here. The format follows
   part of the value, so the service used a file of that literal name. A ` #` after a value now
   starts a comment, as in a shell file; a `#` inside a word or inside quotes is kept.
 
-## [0.1.0] - not yet released
+## [0.1.0] - 2026-12-20
 
-First public release.
+First public version; 0.2.0 replaced it the same day.
 
 ### Added
 

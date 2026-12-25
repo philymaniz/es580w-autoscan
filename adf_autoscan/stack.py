@@ -66,18 +66,23 @@ def scan_sheets(conf, opts):
     """The part that needs the scanner: pull the stack through and store each side as a JPEG file.
 
     Returns the job (locked) for `finish`. Raises ScanError; kind "empty" means there was nothing
-    to scan, "space" that WORKDIR is (nearly) full. The caller holds the scan lock.
+    to scan, "space" that WORKDIR is (nearly) full; `fed` is False when no sheet has moved. The
+    caller holds the scan lock.
 
     Each stack gets its own folder under WORKDIR. After a failure it stays, with the sides that
     were complete before it, and its path is in the log line; a side cut off by the failure is
-    renamed *.jpg.partial and not used. A failure before the first complete side leaves nothing."""
+    renamed *.jpg.partial and not used. A failure before the first complete side leaves no folder.
+
+    The file WORKDIR/.feeding is there from before the first sheet moves until the last one is
+    through. After a scan that failed or was cut off (power cut, killed) it stays: the feeder may
+    hold the rest of the stack, and the service scans nothing until it has seen it empty."""
     s = settings(conf, opts)
     root = conf["WORKDIR"]
     os.makedirs(root, exist_ok=True)
     reserve = int(conf["MIN_FREE_MB"])
     if reserve and jobs.free_mb(root) < reserve:
         raise ScanError("space", "only %d MB free in %s (MIN_FREE_MB=%d): no scan started"
-                        % (jobs.free_mb(root), root, reserve))
+                        % (jobs.free_mb(root), root, reserve), fed=False)
 
     def before_side():
         # one statvfs call per side and nothing written: stop while there is still room to finish
@@ -85,50 +90,105 @@ def scan_sheets(conf, opts):
         if reserve and jobs.free_mb(root) < reserve // 2:
             raise ScanError("space", "less than %d MB free in %s: scan stopped" % (reserve // 2, root))
 
-    job = jobs.create(root, s)
-    job.started = time.monotonic()
-    scanner = None
+    scanner, marked = esci2.Scanner(conf["USB_ID"], s["color_tables"]), False
     try:
-        scanner = esci2.Scanner(conf["USB_ID"], s["color_tables"])
+        marked = jobs.mark_feeding(root)
+        job = _scan_into(jobs.create(root, s), root, scanner, s, before_side)
+    except BaseException as e:
+        if (marked and not scanner.feeding) or (isinstance(e, ScanError) and e.kind == "empty"):
+            jobs.clear_feeding(root)            # nothing went in, or nothing is left
+        if jobs.is_no_space(e):
+            raise _disk_full(root, e, fed=False) from e
+        raise
+    jobs.clear_feeding(root)
+    return job
+
+
+def _scan_into(job, root, scanner, s, before_side):
+    """Scan the stack into the new job's folder; the job, or ScanError (see `scan_sheets`)."""
+    job.started = time.monotonic()
+    scanned = None
+    try:
         with scanner:
             scanned = scanner.scan(job.folder, s["scan_sides"], s["mode"], s["dpi"], s["quality"], before_side)
     except BaseException as e:
-        error = ScanError("space", "disk full in %s: %s" % (root, e.strerror)) if jobs.is_no_space(e) else e
-        _scan_failed(job, scanner.completed if scanner else [], error)
-        if error is e:
-            raise
-        raise error from e
+        if scanned and isinstance(e, Exception):
+            # every side is on disk; only letting go of the scanner failed (switched off, unplugged)
+            log("warn", "kind=release result=failed text=%s" % shlex.quote(str(e)))
+        else:
+            error = e
+            if jobs.is_no_space(e):
+                error = _disk_full(root, e, scanner.feeding)
+            elif not scanner.feeding:
+                if isinstance(e, OSError):                  # nothing but USB is in use up to here
+                    error = ScanError("absent", "scanner not reachable: %s" % e, fed=False)
+                elif isinstance(e, ScanError):
+                    e.fed = False
+            _scan_failed(job, scanner.completed, error)
+            if error is e:
+                raise
+            raise error from e
     if not scanned:
         jobs.remove_folder(job.folder, root, job)
         raise ScanError("empty", "no pages scanned")
     job.secs_scan = time.monotonic() - job.started
-    job.save(state="scanned", sides=[os.path.basename(p[0]) for p in scanned])
+    names = [os.path.basename(p[0]) for p in scanned]
+    try:
+        job.save(state="scanned", sides=names, side_bytes=job.side_sizes(names))
+    except OSError as e:
+        _no_manifest(job, e)                # every side is there: go on, the PDF may still have room
     return job
+
+
+def _disk_full(root, error, fed):
+    return ScanError("space", "disk full in %s: %s" % (root, error.strerror), fed)
+
+
+def _no_manifest(job, error):
+    """The manifest could not be written. The one before it still says "scanning", which is enough
+    for `finish` to find the whole sides."""
+    log("warn", "kind=manifest result=failed text=%s workdir=%s" % (shlex.quote(str(error)), job.folder))
 
 
 def _scan_failed(job, completed, error):
     """Keep what is whole of a failed scan and say where it is; or, with nothing whole, remove the
-    folder (it holds only files this program wrote)."""
-    whole = {os.path.basename(p[0]) for p in completed}
-    for name in os.listdir(job.folder):
-        if jobs.SIDE_FILE.match(name) and name not in whole:
-            os.rename(os.path.join(job.folder, name), os.path.join(job.folder, name + ".partial"))
+    folder (it holds only files this program wrote). The disk may be what failed, so nothing here
+    stops the log line, and the job's lock is let go in every case."""
+    names = sorted(os.path.basename(p[0]) for p in completed)
     kind = error.kind if isinstance(error, ScanError) else "exception"
     text = str(error) if isinstance(error, ScanError) else repr(error)
-    if not whole:
-        try:
-            jobs.remove_folder(job.folder, os.path.dirname(job.folder), job)
-        except (jobs.JobError, OSError):
-            job.save(state="scan-failed", error=text[:300])
-            job.release()
-        if kind != "empty":
-            log("warn", "kind=scan result=failed reason=%s text=%s sides_kept=0" % (kind, shlex.quote(text)))
-        return
-    job.save(state="scan-failed", sides=sorted(whole), error=text[:300])
-    job.release()
-    log("warn", "kind=scan result=failed reason=%s text=%s sides_kept=%d workdir=%s todo=%s"
-        % (kind, shlex.quote(text), len(whole), job.folder,
-           shlex.quote("adf-autoscan finish %s makes a PDF of the kept sides" % job.folder)))
+    job.data["sides"] = names
+    try:
+        for name in os.listdir(job.folder):
+            if jobs.SIDE_FILE.match(name) and name not in names:
+                os.rename(os.path.join(job.folder, name), os.path.join(job.folder, name + ".partial"))
+        if names:
+            _sync_sides(job)
+            job.save(state="scan-failed", side_bytes=job.side_sizes(names), error=text[:300])
+        else:
+            try:
+                jobs.remove_folder(job.folder, os.path.dirname(job.folder), job)
+            except (jobs.JobError, OSError):
+                job.save(state="scan-failed", error=text[:300])
+    except OSError as e:
+        _no_manifest(job, e)
+    finally:
+        job.release()
+    if names:
+        log("warn", "kind=scan result=failed reason=%s text=%s sides_kept=%d workdir=%s todo=%s"
+            % (kind, shlex.quote(text), len(names), job.folder,
+               shlex.quote("adf-autoscan finish %s makes a PDF of the kept sides" % job.folder)))
+    elif kind != "empty":
+        log("warn", "kind=scan result=failed reason=%s text=%s sides_kept=0" % (kind, shlex.quote(text)))
+
+
+def _sync_sides(job):
+    """The sides are the only copy of the stack: on the disk with them before anything else. A disk
+    that cannot do it is no reason to stop, the sides can still be read."""
+    try:
+        job.sync_sides()
+    except OSError as e:
+        log("warn", "kind=sync result=failed text=%s workdir=%s" % (shlex.quote(str(e)), job.folder))
 
 
 def finish(conf, job, output=True):
@@ -142,18 +202,20 @@ def finish(conf, job, output=True):
     d = job.data
     sides = job.side_paths()
     try:
+        if job.source == job.folder:
+            _sync_sides(job)            # here and not after the scan: the next stack does not wait for it
         keep, dropped, trimmed = _pages(job, sides)
         size = sum(os.path.getsize(p) for p in keep)
         pdf_name = job.pdf_name()
         duplicate = False
         if not output:
-            write_pdf(os.path.join(job.folder, pdf_name), keep, d["dpi"])
+            _write_in_folder(os.path.join(job.folder, pdf_name), keep, d["dpi"])
             job.save(state="kept-pdf")
             dest = job.folder
         elif conf["OUTPUT_CMD"]:
             pdf = os.path.join(job.folder, pdf_name)
             _check_room(conf["WORKDIR"], keep, "WORKDIR")
-            write_pdf(pdf, keep, d["dpi"])
+            _write_in_folder(pdf, keep, d["dpi"])
             job.save(state="delivering")            # from here on, a crash means: maybe delivered
             # exit status 0 means taken; from here on nothing may turn this into a failure (a retry
             # would deliver it twice). The PDF, if the command left it, goes with the work folder.
@@ -181,28 +243,43 @@ def finish(conf, job, output=True):
 def _pages(job, sides):
     """The JPEG files that go into the PDF: blank sides left out and sides trimmed, when turned on.
     A trimmed side is a new file (s0001A.trim.jpg): the scanner's file is never changed. With
-    BLANK=keep and TRIM=no nothing is decoded at all."""
-    d = job.data
-    keep, dropped, trimmed = [], 0, 0
+    BLANK=keep and TRIM=no nothing is decoded at all. A side that cannot be looked at (damaged, no
+    Pillow, no memory) goes in as it is: both are extras, and no reason to hold up the stack."""
+    if job.data["blank"] != "drop" and job.data["trim"] != "yes":
+        return [path for path, _side, _sheet in sides], 0, 0
+    keep, dropped, trimmed, not_seen = [], 0, 0, []
     for path, _side, _sheet in sides:
-        if d["blank"] != "drop" and d["trim"] != "yes":
-            keep.append(path)
-            continue
-        width, height, _ = pages.jpeg_info(path)
-        grey = pages.preview(path)
-        if d["blank"] == "drop" and pages.is_blank(grey, width, d["dpi"], d["blank_contrast"], d["blank_margin_mm"]):
+        try:
+            page = _look(job, path)
+        except Exception as e:
+            page = path
+            not_seen.append("%s: %r" % (os.path.basename(path), e))
+        if page is None:
             dropped += 1
-            continue
-        if d["trim"] == "yes":
-            bottom = pages.content_bottom(grey, width, height, d["dpi"], d["blank_contrast"], d["blank_margin_mm"])
-            target = os.path.join(job.folder, os.path.basename(path)[:-len(".jpg")] + ".trim.jpg")
-            if bottom <= height * (1 - pages.TRIM_MIN_SAVING) and pages.trim(path, target, width, bottom):
-                path = target
-                trimmed += 1
-        keep.append(path)
+        else:
+            keep.append(page)
+            trimmed += page != path
+    if not_seen:
+        log("warn", "kind=look result=failed id=%s sides=%d text=%s"
+            % (job.id, len(not_seen), shlex.quote(not_seen[0][:300])))
     if not keep:                      # all blank: keep the first side, so nothing is lost silently
         keep = [sides[0][0]]
     return keep, dropped, trimmed
+
+
+def _look(job, path):
+    """The file to use for one side: None when it is blank, its trimmed copy, or `path` itself."""
+    d = job.data
+    width, height, _ = pages.jpeg_info(path)
+    grey = pages.preview(path)
+    if d["blank"] == "drop" and pages.is_blank(grey, width, d["dpi"], d["blank_contrast"], d["blank_margin_mm"]):
+        return None
+    if d["trim"] == "yes":
+        bottom = pages.content_bottom(grey, width, height, d["dpi"], d["blank_contrast"], d["blank_margin_mm"])
+        target = os.path.join(job.folder, os.path.basename(path)[:-len(".jpg")] + ".trim.jpg")
+        if bottom <= height * (1 - pages.TRIM_MIN_SAVING) and pages.trim(path, target, width, bottom):
+            return target
+    return path
 
 
 def _check_room(folder, files, label):
@@ -216,6 +293,20 @@ def _check_room(folder, files, label):
         return
     if free < need:
         raise ScanError("space", "%s has %d MB free, the PDF needs about %d MB" % (label, free, need))
+
+
+def _write_in_folder(pdf, files, dpi):
+    """Write the PDF into the work folder; no half file stays when that fails (disk full)."""
+    try:
+        write_pdf(pdf, files, dpi)
+    except BaseException as e:
+        try:
+            os.unlink(pdf)
+        except OSError:
+            pass                                    # not even begun; the first error is the one to report
+        if jobs.is_no_space(e):
+            raise ScanError("space", "WORKDIR is full: %s" % e.strerror) from e
+        raise
 
 
 def _publish(out_dir, pdf_name, files, dpi):
@@ -250,6 +341,7 @@ def _publish(out_dir, pdf_name, files, dpi):
             os.rename(part, final)
             return False
         finally:
+            jobs.sync_folder(out_dir)               # the name too, before the sides are removed
             try:
                 os.unlink(part)
             except FileNotFoundError:
@@ -386,6 +478,21 @@ def _complete_sides(folder):
     return good, skipped
 
 
+def _whole_sides(job):
+    """The same for the sides in the job's manifest: missing, empty, or not of the size they had
+    after the scan (manifests up to 0.2.0 do not record it) means a power cut took a part."""
+    sizes = job.data.get("side_bytes", {})
+    good, skipped = [], []
+    for name in job.data["sides"]:
+        path = os.path.join(job.folder, name)
+        size = os.path.getsize(path) if os.path.isfile(path) and not os.path.islink(path) else 0
+        if size and size == sizes.get(name, size):
+            good.append(name)
+        else:
+            skipped.append(name)
+    return good, skipped
+
+
 def finish_folder(conf, folder, dpi=None, blank=None, name=None, redeliver=False):
     """Make and deliver the PDF of a stack that was scanned but not delivered, or of the sides a
     failed scan left. Returns (PDF file name, where it went, sides found, pages kept, note).
@@ -418,15 +525,14 @@ def finish_folder(conf, folder, dpi=None, blank=None, name=None, redeliver=False
     if not names:
         raise ScanError("usage", "no complete scanned sides (s0001A.jpg ...) in %s" % folder)
     s = settings(conf, {k: v for k, v in overrides.items() if v})
-    job = jobs.create(root, s, state="scanned", source=folder)
-    job.save(sides=names)
+    job = jobs.create(root, s, state="scanned", source=folder, sides=names)
     pdf_name, dest, sides, kept = finish(conf, job)
     note = (note + "; " if note else "") + "%s was only read and is left in place" % folder
     return pdf_name, dest, sides, kept, note
 
 
 def _finish_job(conf, job, overrides, redeliver):
-    state, note, refuse = job.data["state"], "", None
+    state, skipped, refuse = job.data["state"], [], None
     if state == "delivered":
         refuse = "this job was delivered already"
     elif state in ("delivering", "deliver-uncertain") and not redeliver:
@@ -435,8 +541,8 @@ def _finish_job(conf, job, overrides, redeliver):
     elif state == "scanning":
         # the process that scanned it stopped without a word (power cut, kill): use what is whole
         job.data["sides"], skipped = _complete_sides(job.folder)
-        if skipped:
-            note = "incomplete sides not used: %s" % " ".join(skipped)
+    else:
+        job.data["sides"], skipped = _whole_sides(job)
     if not refuse and not job.data["sides"]:
         refuse = "no complete scanned sides in %s" % job.folder
     if refuse:
@@ -446,4 +552,4 @@ def _finish_job(conf, job, overrides, redeliver):
         if value:
             job.data[key] = value
     pdf_name, dest, sides, kept = finish(conf, job)
-    return pdf_name, dest, sides, kept, note
+    return pdf_name, dest, sides, kept, "incomplete sides not used: %s" % " ".join(skipped) if skipped else ""

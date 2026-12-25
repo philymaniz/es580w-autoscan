@@ -186,6 +186,17 @@ class Stacks(unittest.TestCase):
         _, _, _, kept, _ = stack.finish_folder(self.conf, folder)
         self.assertEqual((kept, self.pdf()[0]), (1, 1))
 
+    def test_a_damaged_side_is_kept_and_the_others_are_still_tested(self):
+        folder = self.job(["paid", "blank", "sparse-text", "blank"], BLANK="drop")
+        damaged = os.path.join(folder, "s0002A.jpg")
+        os.truncate(damaged, os.path.getsize(damaged) // 2)
+        with open(damaged, "rb") as f:
+            as_it_is = f.read()
+        _, _, sides, kept, _ = stack.finish_folder(self.conf, folder)
+        count, data = self.pdf()
+        self.assertEqual((sides, kept, count), (4, 2, 2))
+        self.assertIn(as_it_is, data)
+
     @unittest.skipUnless(shutil.which("jpegtran"), "jpegtran is not installed")
     def test_trim_keeps_content_near_the_bottom(self):
         folder = self.job(["near-bottom", "sparse-text"], TRIM="yes")

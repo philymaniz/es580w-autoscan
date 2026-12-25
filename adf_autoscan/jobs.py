@@ -34,6 +34,7 @@ MANIFEST = "job.json"
 LOCK = "job.lock"
 FAILED_MARK = ".failed-scan"    # written by versions before 0.1.0 into the folder of a failed scan
 KEPT = "kept"                   # WORKDIR/kept: originals kept after delivery (KEEP_ORIGINALS_DAYS)
+FEEDING = ".feeding"            # in WORKDIR: a scan has pulled in part of a stack, not (yet) all of it
 
 JOB_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 JOB_DIR = re.compile(r"^scan-(\d{8}-\d{6}-[0-9a-f]{6})$")
@@ -90,8 +91,29 @@ class Job:
         name = self.data["name"]
         return "scan_%s%s.pdf" % (self.id, "_" + name if name else "")
 
+    def side_sizes(self, names):
+        """{name: bytes} of these sides, for the manifest: a side cut short later is known by it."""
+        return {name: os.path.getsize(os.path.join(self.folder, name)) for name in names}
+
+    def sync_sides(self):
+        """Put the sides on the disk itself, with the names they have in the work folder. The kernel
+        writes a file when it sees fit, up to half a minute later or more: with a power cut before
+        that the sides would be empty or cut short."""
+        for name in self.data["sides"]:
+            try:
+                fd = os.open(os.path.join(self.folder, name), os.O_RDONLY)
+            except FileNotFoundError:
+                continue                    # whoever reads it next says so
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        sync_folder(self.folder)
+        sync_folder(os.path.dirname(self.folder))
+
     def save(self, **changes):
-        """Write the manifest: temporary file, fsync, rename (a power cut leaves the old or the new one)."""
+        """Write the manifest: temporary file, fsync, rename, fsync of the folder. A power cut leaves
+        the old or the new one, and once this returns, the new one."""
         self.data.update(changes)
         self.data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         tmp = os.path.join(self.folder, MANIFEST + ".tmp")
@@ -101,11 +123,27 @@ class Job:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, os.path.join(self.folder, MANIFEST))
+        sync_folder(self.folder)
 
     def release(self):
         if self.lock_fd is not None:
             os.close(self.lock_fd)
             self.lock_fd = None
+
+
+def sync_folder(path):
+    """Put the names in a folder on the disk itself: a file that is new or renamed can have its old
+    name, or none, after a power cut. Best effort, not every network file system can do it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _lock(folder):
@@ -120,9 +158,10 @@ def _lock(folder):
     return fd
 
 
-def create(root, settings, state="scanning", source=None):
+def create(root, settings, state="scanning", source=None, sides=()):
     """A new job folder in `root` (WORKDIR), locked, with its manifest. `settings`: dpi, quality, mode,
-    sides, blank, trim, blank_contrast, blank_margin_mm, name."""
+    sides, blank, trim, blank_contrast, blank_margin_mm, name. When that fails (disk full), no folder
+    and no lock stay behind. The names in `root` are on the disk itself afterwards."""
     os.makedirs(root, exist_ok=True)
     while True:
         job_id = new_id()
@@ -132,12 +171,52 @@ def create(root, settings, state="scanning", source=None):
             break
         except FileExistsError:
             continue
-    fd = _lock(folder)
-    data = dict(settings, schema=SCHEMA, version=__version__, id=job_id, state=state, sides=[],
+    data = dict(settings, schema=SCHEMA, version=__version__, id=job_id, state=state, sides=list(sides),
                 created=time.strftime("%Y-%m-%dT%H:%M:%S%z"), error="")
-    job = Job(folder, data, fd, source)
-    job.save()
+    job = Job(folder, data, None, source)
+    try:
+        job.lock_fd = _lock(folder)
+        job.save()
+        sync_folder(root)
+    except BaseException:
+        try:
+            remove_folder(folder, root, job)
+        except (JobError, OSError):
+            pass                    # the first error is the one to report
+        job.release()
+        raise
     return job
+
+
+def mark_feeding(root):
+    """Before the first sheet moves: note in `root` that the feeder is about to hold only the rest of
+    a stack. An empty file, so it outlasts a restart, and a power cut once `create` has synced
+    `root`. True when it was not there already."""
+    try:
+        os.close(os.open(os.path.join(root, FEEDING), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640))
+    except FileExistsError:
+        return False
+    return True
+
+
+def is_feeding(root):
+    return os.path.lexists(os.path.join(root, FEEDING))
+
+
+def clear_feeding(root):
+    """The whole stack went through, or the feeder is empty. False (and a log line) when the mark
+    cannot be removed. The removal is on the disk itself afterwards: a power cut does not bring the
+    mark back."""
+    try:
+        os.unlink(os.path.join(root, FEEDING))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log("warn", "kind=wait result=failed text=%s" % shlex.quote(str(e)))
+        return False
+    else:
+        sync_folder(root)
+    return True
 
 
 def read_manifest(folder):
@@ -180,6 +259,8 @@ def _invalid(d, folder_name):
             return "bad or missing %s" % key
     if d.get("scan_sides") not in ("duplex", "simplex"):
         return "bad or missing scan_sides"
+    if not isinstance(d.get("side_bytes", {}), dict):       # not in manifests up to 0.2.0
+        return "bad side_bytes"
     return None
 
 
