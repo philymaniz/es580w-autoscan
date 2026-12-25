@@ -22,4 +22,4 @@ TAG = "adf-autoscan"
 # The one place the version is written (semantic versioning). Everything else reads it from here:
 # `adf-autoscan --version`, the service's start log line, the job manifests. CHANGELOG.md lists the
 # changes of each version.
-__version__ = "0.2.1"
+__version__ = "0.2.2"

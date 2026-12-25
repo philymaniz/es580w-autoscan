@@ -8,6 +8,7 @@ all the default settings (BLANK=keep, TRIM=no) ever read. tests/test_blank.py de
 import errno
 import fcntl
 import io
+import json
 import os
 import re
 import shutil
@@ -104,6 +105,14 @@ class Settings(unittest.TestCase):
         for key in ("DPI", "BLANK", "MAX_PENDING", "OUTPUT_CMD_TIMEOUT", "BLANK_CONTRAST", "USB_ID"):
             self.assertIn(key + "=", str(caught.exception))
 
+    def test_nan_and_infinity_are_not_numbers(self):
+        for key in ("BLANK_MARGIN_MM", "OUTPUT_CMD_TIMEOUT", "POLL", "SETTLE", "KEEP_FAILED_DAYS",
+                    "KEEP_ORIGINALS_DAYS", "HEARTBEAT"):
+            for value in ("nan", "-nan", "inf", "Infinity", "1e999"):
+                with self.assertRaises(config.ConfigError, msg="%s=%s" % (key, value)) as caught:
+                    config.validate(dict(config.DEFAULTS, **{key: value}))
+                self.assertIn("%s=%s is not a number" % (key, value), str(caught.exception))
+
     def test_cli_reports_bad_settings(self):
         with mock.patch.object(config, "load", side_effect=config.ConfigError("bad line")), \
                 mock.patch("sys.stderr", io.StringIO()) as err:
@@ -196,6 +205,23 @@ class Quiet(unittest.TestCase):
         job = stack.scan_sheets(self.conf, {})
         job.release()
         return job.folder
+
+    def age(self, folder, days):
+        """Make a work folder one of `days` ago, from before the last boot."""
+        path = os.path.join(folder, "job.json")
+        with open(path) as f:
+            data = json.load(f)
+        with open(path, "w") as f:
+            json.dump(dict(data, boot={"id": "an earlier boot", "up": 100}), f)
+        then = time.time() - days * 86400
+        os.utime(path, (then, then))
+
+    def prune_after(self, conf, days, clock=0, boot=None):
+        """The clean-up `days` from now, with the clock set forward by `clock` days in between, and in
+        the same boot or the one named `boot`."""
+        this_boot, up = jobs.boot_clock()
+        with mock.patch.object(jobs, "boot_clock", return_value=(boot or this_boot, up + int(days * 86400))):
+            return jobs.prune(conf, now=time.time() + (days + clock) * 86400)
 
     def folders(self):
         """The names of the work folders."""
@@ -411,6 +437,38 @@ class SameSecond(Quiet):
         stack.finish_folder(self.conf, folder)                             # and it can be finished later
         self.assertEqual(len(self.delivered()), 1)
 
+    def test_a_half_pdf_left_by_a_kill_goes_with_the_next_delivery(self):
+        folder = self.scanned_job()
+        others = [".scan_20260101-120000-abcdef.pdf.0a1b2c3d.part",             # of another stack
+                  ".scan_%s.pdf.mine.part" % os.path.basename(folder)[len("scan-"):], "x.part"]
+        for name in others:
+            open(os.path.join(self.out, name), "w").close()
+        # a process of its own, killed when it has written a part of the PDF
+        code = ("import os, signal, sys; from adf_autoscan import config, stack\n"
+                "def half(f, files, dpi):\n"
+                "    f.write(b'%PDF-1.4 half'); f.flush(); os.kill(os.getpid(), signal.SIGKILL)\n"
+                "stack.write_pdf = half\n"
+                "conf = dict(config.DEFAULTS, WORKDIR=sys.argv[1], OUTPUT_DIR=sys.argv[2])\n"
+                "stack.finish_folder(conf, sys.argv[3], name='tax')\n")
+        killed = subprocess.run([sys.executable, "-c", code, self.work, self.out, folder], cwd=ROOT)
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        self.assertEqual(len(self.delivered()), len(others) + 1)
+        name, _, _, _, _ = stack.finish_folder(self.conf, folder)
+        self.assertEqual(self.delivered(), sorted(others + [name]))
+        self.assertIn("kind=cleanup result=ok", " ".join(t for _, t in self.lines))
+
+    def test_an_output_folder_that_cannot_be_listed_is_no_failure(self):
+        real = os.listdir
+
+        def listdir(path):
+            if path == self.out:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real(path)
+        with mock.patch.object(stack.os, "listdir", listdir):
+            self.scan(sheets(1))
+        self.assertEqual((len(self.delivered()), os.listdir(self.work)), (1, []))
+        self.assertEqual([level for level, _ in self.lines], ["ok"])
+
     def test_temporary_name_of_another_job_is_left_alone(self):
         other = os.path.join(self.out, ".scan_x.pdf.aaaaaaaa.part")
         with open(other, "wb") as f:
@@ -596,6 +654,17 @@ class OutputCommand(Quiet):
         self.assertIn("cannot be started", str(caught.exception))
         self.assertEqual(jobs.read_manifest(self.only_folder())["state"], "deliver-failed")
 
+    def test_a_command_that_was_killed_is_not_run_again_by_accident(self):
+        conf = self.command('cp "$3" %s/\nkill -KILL $$\n' % self.out)       # after it delivered
+        with self.assertRaises(esci2.ScanError) as caught:
+            self.scan(sheets(1), conf=conf)
+        self.assertIn("killed by signal 9", str(caught.exception))
+        folder = self.only_folder()
+        self.assertEqual(jobs.read_manifest(folder)["state"], "deliver-uncertain")
+        with self.assertRaises(esci2.ScanError):
+            stack.finish_folder(conf, folder)
+        self.assertEqual(len(self.delivered()), 1)
+
     def test_timeout_stops_the_command_and_its_children(self):
         pidfile = os.path.join(self.dir, "child.pid")
         conf = dict(self.command("sleep 60 &\necho $! > %s\nwait\n" % pidfile), OUTPUT_CMD_TIMEOUT="1")
@@ -620,6 +689,42 @@ class OutputCommand(Quiet):
         with self.assertRaises(esci2.ScanError):
             stack.finish_folder(self.command('mv "$3" %s/\n' % self.out), folder)
         stack.finish_folder(self.command('mv "$3" %s/\n' % self.out), folder, redeliver=True)
+        self.assertEqual(len(self.delivered()), 1)
+
+    def test_ctrl_c_while_the_command_runs_is_not_delivered_again_by_accident(self):
+        # the command has taken the PDF and is not done yet when somebody presses Ctrl-C
+        taken = os.path.join(self.dir, "taken")
+        conf = self.command('cp "$3" %s/ && : > %s\nsleep 60\n' % (self.out, taken))
+
+        class Interrupted(subprocess.Popen):
+            def wait(self, timeout=None):
+                if not self.interrupted:
+                    type(self).interrupted = True
+                    while not os.path.exists(taken):
+                        time.sleep(0.02)
+                    raise KeyboardInterrupt
+                return super().wait(timeout)
+            interrupted = False
+        with mock.patch.object(stack.subprocess, "Popen", Interrupted), self.assertRaises(KeyboardInterrupt):
+            self.scan(sheets(1), conf=conf)
+        folder = self.only_folder()
+        self.assertEqual(jobs.read_manifest(folder)["state"], "deliver-uncertain")
+        self.assertIn("--redeliver", self.lines[-1][1])
+        again = self.command('cp "$3" %s/second.pdf\n' % self.out)
+        with self.assertRaises(esci2.ScanError):
+            stack.finish_folder(again, folder)
+        self.assertNotIn("second.pdf", self.delivered())
+        stack.finish_folder(again, folder, redeliver=True)
+        self.assertIn("second.pdf", self.delivered())
+
+    def test_ctrl_c_before_the_command_starts_can_simply_be_finished(self):
+        conf = self.command('mv "$3" %s/\n' % self.out)
+        with mock.patch.object(stack, "write_pdf", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.scan(sheets(1), conf=conf)
+        folder = self.only_folder()
+        self.assertEqual(jobs.read_manifest(folder)["state"], "finish-failed")
+        stack.finish_folder(conf, folder)
         self.assertEqual(len(self.delivered()), 1)
 
     def test_a_later_job_is_not_held_up_by_a_failed_one(self):
@@ -796,7 +901,7 @@ class Recovery(Quiet):
         with self.assertRaises(esci2.ScanError) as caught:
             stack.finish_folder(self.conf, job.folder)
         self.assertEqual(caught.exception.kind, "busy")
-        self.assertEqual(jobs.prune(dict(self.conf, KEEP_FAILED_DAYS="1"), now=time.time() + 9e6), 0)
+        self.assertEqual(self.prune_after(dict(self.conf, KEEP_FAILED_DAYS="1"), 100), 0)
         job.release()
         self.assertTrue(os.path.exists(os.path.join(job.folder, "s0001A.jpg")))
 
@@ -930,16 +1035,14 @@ class PowerCut(Quiet):
 class Prune(Quiet):
     def make_failed(self, age_days):
         folder = self.failed_scan()
-        old = time.time() - age_days * 86400
-        os.utime(os.path.join(folder, "job.json"), (old, old))
+        self.age(folder, age_days)
         return folder
 
     def test_only_old_failed_scans_go(self):
         old = self.make_failed(10)
         new = self.make_failed(1)
         waiting = self.scanned_job()                                    # scanned, not delivered: never
-        t = time.time() - 30 * 86400
-        os.utime(os.path.join(waiting, "job.json"), (t, t))
+        self.age(waiting, 30)
         self.assertEqual(jobs.prune(dict(self.conf, KEEP_FAILED_DAYS="0")), 0)
         self.assertEqual(jobs.prune(self.conf), 1)
         self.assertEqual(sorted(os.listdir(self.work)), sorted(os.path.basename(f) for f in (new, waiting)))
@@ -968,6 +1071,35 @@ class Prune(Quiet):
         self.assertEqual(sorted(os.listdir(os.path.join(self.work, "scan-20250101-000002.cccccc"))),
                          [jobs.FAILED_MARK, "job.lock", "notes.txt", "s0001A.jpg"])
 
+    def test_setting_the_clock_does_not_age_a_failed_scan(self):
+        """A Raspberry Pi that was off for a month starts with the time of a month ago; a scan fails, and
+        then the clock is set."""
+        folder = self.failed_scan()
+        self.assertEqual(self.prune_after(self.conf, 0.01, clock=30), 0)
+        self.assertTrue(os.path.exists(os.path.join(folder, "s0001A.jpg")))
+        # the next day, after another boot: the time of the file was put right
+        self.assertEqual(self.prune_after(self.conf, 1, clock=30, boot="the next"), 0)
+        self.assertEqual(self.prune_after(self.conf, 6.9, clock=30, boot="the next"), 0)
+        self.assertEqual(self.prune_after(self.conf, 7.1, clock=30, boot="the next"), 1)
+
+    def test_a_number_of_days_that_is_none_removes_nothing(self):
+        self.make_failed(1000)
+        self.assertEqual(jobs.prune(dict(self.conf, KEEP_FAILED_DAYS="nan")), 0)
+
+    def test_seven_days_in_one_boot(self):
+        self.failed_scan()
+        self.assertEqual(self.prune_after(self.conf, 6.9), 0)
+        self.assertEqual(self.prune_after(self.conf, 7.1, clock=-30), 1)
+
+    def test_a_manifest_without_the_uptime_goes_by_its_date(self):          # up to 0.2.1
+        for boot in (None, {"id": jobs.boot_clock()[0]}, "x"):
+            folder = self.failed_scan()
+            with open(os.path.join(folder, "job.json")) as f:
+                data = json.load(f)
+            with open(os.path.join(folder, "job.json"), "w") as f:
+                json.dump(dict(data, boot=boot), f)
+            self.assertEqual((self.prune_after(self.conf, 6), self.prune_after(self.conf, 8)), (0, 1), boot)
+
     def test_untrusted_manifest_is_left_alone(self):
         folder = self.make_failed(10)
         with open(os.path.join(folder, "job.json"), "w") as f:
@@ -987,7 +1119,7 @@ class KeepOriginals(Quiet):
         self.assertEqual(sorted(os.listdir(folder)), ["job.json", "job.lock", "s0001A.jpg", "s0001B.jpg"])
         self.assertEqual(jobs.read_manifest(folder)["state"], "delivered")
         self.assertEqual(jobs.prune(conf), 0)                               # not old yet
-        self.assertEqual(jobs.prune(conf, now=time.time() + 3 * 86400), 1)
+        self.assertEqual(self.prune_after(conf, 3), 1)
         self.assertEqual(os.listdir(kept_root), [])
 
     def test_kept_originals_are_not_delivered_again(self):
@@ -1001,13 +1133,46 @@ class KeepOriginals(Quiet):
         self.assertIn("left in place", note)
         self.assertEqual(sorted(os.listdir(folder)), before)
 
+    def test_only_files_of_this_program_are_deleted(self):
+        conf = dict(self.conf, KEEP_ORIGINALS_DAYS="2")
+        folder = self.scanned_job()
+        own = os.path.basename(folder).replace("scan-", "scan_")
+        others = ["my-notes.pdf", own + "_signed.pdf", "scan_20260101-120000-abcdef.pdf", "old.partial", "x.trim.jpg"]
+        for name in others:
+            open(os.path.join(folder, name), "w").close()
+        for name in (own + ".pdf", "s0001A.trim.jpg", "s0002A.jpg.partial"):       # what it does leave
+            open(os.path.join(folder, name), "w").close()
+        stack.finish_folder(conf, folder)
+        self.assertEqual(len(self.delivered()), 1)
+        kept = os.path.join(self.work, jobs.KEPT, os.path.basename(folder))
+        self.assertEqual(sorted(os.listdir(kept)), sorted(others + ["job.json", "job.lock", "s0001A.jpg", "s0001B.jpg"]))
+
+    def test_a_folder_with_another_pdf_is_never_removed(self):
+        for name in ("scan_20260101-120000-abcdef.pdf", "%s_signed.pdf"):
+            folder = self.scanned_job()
+            path = os.path.join(folder, name.replace("%s", os.path.basename(folder).replace("scan-", "scan_")))
+            open(path, "w").close()
+            stack.finish_folder(self.conf, folder)
+            self.assertTrue(os.path.exists(path), name)
+            self.assertIn("kind=cleanup result=failed", " ".join(t for _, t in self.lines))
+            self.assertEqual(jobs.read_manifest(folder)["state"], "delivered")
+
+    def test_the_pdf_of_no_output_goes_also_under_a_new_name(self):
+        for conf in (self.conf, dict(self.conf, KEEP_ORIGINALS_DAYS="2")):
+            self.scan(sheets(1), opts={"name": "tax", "output": False})
+            folder = self.only_folder()
+            stack.finish_folder(conf, folder, name="house")
+            self.assertEqual(self.folders(), [])
+        kept = os.path.join(self.work, jobs.KEPT, os.path.basename(folder))
+        self.assertEqual(sorted(os.listdir(kept)), ["job.json", "job.lock", "s0001A.jpg", "s0001B.jpg"])
+
     def test_kept_folders_are_separate_from_failed_and_waiting_ones(self):
         conf = dict(self.conf, KEEP_ORIGINALS_DAYS="2", KEEP_FAILED_DAYS="1")
         failed = self.failed_scan()
         waiting = self.scanned_job()
         self.scan(sheets(1), conf=conf)
         # 3 days later the failed scan and the kept originals go; the stack never delivered stays
-        self.assertEqual(jobs.prune(conf, now=time.time() + 3 * 86400), 2)
+        self.assertEqual(self.prune_after(conf, 3), 2)
         self.assertFalse(os.path.exists(failed))
         self.assertTrue(os.path.exists(os.path.join(waiting, "s0001A.jpg")))
 
@@ -1531,6 +1696,22 @@ class Run(Quiet):
         self.assertIn("version=%s " % __version__, start)
         self.assertIn(" color_tables=%s " % conf["COLOR_TABLES"], start)
 
+    def test_the_clean_up_also_runs_when_the_clock_was_set(self):
+        offset, looks, pruned = [1000.0], [], []
+
+        def probe(conf):
+            looks.append(len(pruned))
+            if len(looks) == 2:
+                offset[0] += 30 * 86400
+            if len(looks) == 4:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return esci2.EMPTY, ""
+        with mock.patch.object(daemon.esci2, "probe", probe), \
+                mock.patch.object(jobs, "clock_offset", lambda: offset[0]), \
+                mock.patch.object(jobs, "prune", pruned.append):
+            self.assertEqual(daemon.run(dict(self.conf, POLL="0.5")), 0)
+        self.assertEqual(looks, [1, 1, 2, 2])
+
     def test_service_stops_when_output_is_unusable(self):
         conf = dict(self.conf, OUTPUT_DIR=os.path.join(self.dir, "missing"))
         self.assertEqual(daemon.run(conf), 1)
@@ -1553,6 +1734,57 @@ class Run(Quiet):
         self.assertIn("state=scan-failed", text)
         self.assertIn("state=deliver-uncertain", text)
         self.assertIn("--redeliver", text)
+
+    def test_the_unit_lets_a_running_command_finish(self):
+        with open(os.path.join(ROOT, "adf-autoscan.service")) as f:
+            unit = f.read().splitlines()
+        self.assertIn("KillMode=mixed", unit)       # the default stops OUTPUT_CMD along with the service
+        self.assertIn("TimeoutStopSec=30min", unit)
+
+    def test_a_stack_left_by_a_crash_is_named_and_waits(self):
+        folder = self.scanned_job()
+
+        def probe(conf):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return esci2.EMPTY, ""
+        with mock.patch.object(daemon.esci2, "probe", probe):
+            self.assertEqual(daemon.run(self.conf), 0)
+        self.assertEqual((self.delivered(), jobs.read_manifest(folder)["state"]), ([], "scanned"))
+        self.assertIn(("warn", "kind=recover state=scanned folder=%s sides=2 todo='adf-autoscan finish %s'"
+                       % (folder, folder)), self.lines)
+
+    def stopped_at(self, moment):
+        """Run the service with a feeder that never gets empty; SIGTERM comes at the first `moment`.
+        The number of stacks scanned."""
+        ready = [jobs.open_job(self.scanned_job(), self.work) for _ in range(3)]
+        done = []
+
+        def happens(what):
+            if what == moment and not any(d == "SIGTERM" for d in done):
+                done.append("SIGTERM")
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        def probe(conf):
+            happens("probe")
+            return esci2.PAPER, ""
+
+        def scan(conf, opts):
+            job = ready.pop()                       # the fourth is an error, and that ends the loop
+            done.append("scan")
+            happens("scan")
+            return job
+        with mock.patch.object(daemon.esci2, "probe", probe), mock.patch.object(daemon.stack, "scan_sheets", scan):
+            self.assertEqual(daemon.run(dict(self.conf, SETTLE="0.1")), 0)
+        for job in ready:
+            job.release()
+        self.assertEqual(len(self.delivered()), done.count("scan"))
+        return done.count("scan")
+
+    def test_no_stack_is_started_after_a_stop(self):
+        self.assertEqual(self.stopped_at("probe"), 0)           # while the stack was settling
+
+    def test_a_stop_during_a_scan_finishes_that_stack_only(self):
+        self.assertEqual(self.stopped_at("scan"), 1)
 
     def test_stop_finishes_queued_stacks(self):
         folder = self.scanned_job()
@@ -1590,6 +1822,21 @@ class CommandLine(Quiet):
             self.assertEqual(cli.main(["--config", path, "probe"]), 1)
         self.assertEqual(out.getvalue(), "adf-autoscan: own\n")
 
+    def test_a_settings_file_that_was_named_must_be_there(self):
+        self.addCleanup(setattr, config, "CONF", config.CONF)
+        for path in (os.path.join(self.dir, "typo.conf"), self.dir, ""):
+            with mock.patch.object(cli.esci2, "probe") as probe, mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(cli.main(["--config", path, "probe"]), 2)
+            probe.assert_not_called()
+            self.assertIn(path, err.getvalue())
+
+    def test_no_settings_file_at_the_usual_place_means_the_defaults(self):
+        with mock.patch.object(config, "CONF", os.path.join(self.dir, "none")), \
+                mock.patch.object(cli.esci2, "probe", lambda conf: (esci2.EMPTY, conf["DPI"])), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(cli.main(["probe"]), 1)
+        self.assertEqual(out.getvalue(), "adf-autoscan: 600\n")
+
     def test_scan_defaults_override_nothing(self):
         args = self.parse("scan")
         self.assertEqual((args.sides, args.mode, args.dpi, args.quality, args.blank, args.output, args.name,
@@ -1597,6 +1844,7 @@ class CommandLine(Quiet):
 
     def test_bad_arguments_exit_2(self):
         for argv in (["scan", "--dpi"], ["scan", "--dpi", "many"], ["scan", "bad/name"], ["scan", "x" * 41],
+                     ["scan", "re\u00e7u"], ["finish", "folder", "\u0663"], ["scan", "\u7a0e"],
                      ["scan", "--nope"], ["fly"], ["finish"],
                      ["scan", "--color-tables", "factory"]):
             with self.assertRaises(SystemExit) as caught, mock.patch("sys.stderr", io.StringIO()):
@@ -1604,9 +1852,10 @@ class CommandLine(Quiet):
             self.assertEqual(caught.exception.code, 2, argv)
 
     def test_no_command_prints_help_and_exits_2(self):
-        with mock.patch("sys.stdout", io.StringIO()) as out:
-            self.assertEqual(cli.main([]), 2)
-        self.assertIn("probe | scan | finish | jobs | run", out.getvalue())
+        for argv in ([], ["--config", "/nonexistent/x.conf"]):
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(cli.main(argv), 2)
+            self.assertIn("probe | scan | finish | jobs | run", out.getvalue())
 
     def test_version(self):
         with self.assertRaises(SystemExit) as caught, mock.patch("sys.stdout", io.StringIO()) as out:

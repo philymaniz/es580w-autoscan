@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 philymaniz
 """Settings: built-in defaults, overridden by KEY=value lines in /etc/default/adf-autoscan."""
+import math
 import os
 import shlex
 import shutil
@@ -113,6 +114,8 @@ def check_output(conf):
 def _number(conf, key, low, high=None, integer=True):
     try:
         value = int(conf[key]) if integer else float(conf[key])
+        if not math.isfinite(value):            # float() takes "nan" and "inf", and no comparison stops nan
+            raise ValueError
     except ValueError:
         return "%s=%s is not a number" % (key, conf[key])
     if value < low or (high is not None and value > high):

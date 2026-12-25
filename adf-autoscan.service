@@ -12,6 +12,8 @@ RestartSec=10
 # on stop the stack being scanned and the PDFs queued are still finished; a long stack on a
 # Raspberry Pi Zero can take many minutes
 TimeoutStopSec=30min
+# the stop signal goes to the service alone, not to an OUTPUT_CMD or jpegtran it is waiting for
+KillMode=mixed
 ProtectSystem=strict
 ReadWritePaths=/var/local/adf-autoscan
 # a site adds its output folder (and groups) in a drop-in: systemctl edit adf-autoscan

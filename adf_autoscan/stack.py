@@ -14,9 +14,11 @@ the log line, and `adf-autoscan finish` can make and deliver the PDF later.
 import errno
 import filecmp
 import os
+import re
 import secrets
 import shlex
 import signal
+import stat
 import subprocess
 import time
 
@@ -199,6 +201,7 @@ def finish(conf, job, output=True):
     deliver-uncertain), one log line says where they are, and the exception is raised again.
     The job's lock is released in every case."""
     started = getattr(job, "started", time.monotonic())
+    handed_over = False                 # OUTPUT_CMD may have the PDF
     d = job.data
     sides = job.side_paths()
     try:
@@ -219,6 +222,7 @@ def finish(conf, job, output=True):
             job.save(state="delivering")            # from here on, a crash means: maybe delivered
             # exit status 0 means taken; from here on nothing may turn this into a failure (a retry
             # would deliver it twice). The PDF, if the command left it, goes with the work folder.
+            handed_over = True
             dest = _run_output_cmd(conf, pdf)
         elif conf["OUTPUT_DIR"]:
             dest = conf["OUTPUT_DIR"]
@@ -226,9 +230,11 @@ def finish(conf, job, output=True):
         else:
             raise ScanError("usage", "neither OUTPUT_CMD nor OUTPUT_DIR is set")
     except BaseException as e:
-        _finish_failed(conf, job, e)
+        _finish_failed(conf, job, e, handed_over)
         raise
     if output:
+        if not conf["OUTPUT_CMD"]:
+            _remove_old_parts(dest, job)
         _after_delivery(conf, job, pdf_name, len(keep))
     else:
         job.release()
@@ -364,6 +370,21 @@ def _new_part(out_dir, pdf_name):
     raise ScanError("deliver", "no free temporary file name in OUTPUT_DIR")
 
 
+def _remove_old_parts(out_dir, job):
+    """The temporary files that earlier attempts at this very stack left in OUTPUT_DIR because they were
+    killed (power cut). The id in the name is the job's own and its lock is held, so nobody is writing
+    them. Only called once the PDF is delivered, and never a reason to fail."""
+    ours = re.compile(r"\.scan_%s(_[A-Za-z0-9_-]{1,40})?\.pdf\.[0-9a-f]{8}\.part" % re.escape(job.id))
+    try:
+        for name in os.listdir(out_dir):
+            path = os.path.join(out_dir, name)
+            if ours.fullmatch(name) and stat.S_ISREG(os.lstat(path).st_mode):
+                os.unlink(path)
+                log("info", "kind=cleanup result=ok text=%s" % shlex.quote("half PDF of an earlier attempt removed: " + name))
+    except OSError:
+        pass                        # a folder that may be written to but not listed, for example
+
+
 def _same_file(part, final):
     if filecmp.cmp(part, final, shallow=False):
         return True
@@ -376,7 +397,8 @@ def _run_output_cmd(conf, pdf):
     OUTPUT_CMD_TIMEOUT seconds (0: no limit). Exit status 0 means the PDF was taken (copied or
     moved away). The log names the program only, never its arguments (they may hold a password).
     A command that runs too long is stopped with everything it started (its own process group):
-    SIGTERM, then SIGKILL; whether it delivered is then unknown (ScanError "deliver-uncertain")."""
+    SIGTERM, then SIGKILL; whether it delivered is then unknown (ScanError "deliver-uncertain"), as it
+    is when somebody else killed it."""
     argv = shlex.split(conf["OUTPUT_CMD"]) + [pdf]
     program = os.path.basename(argv[0])
     limit = float(conf["OUTPUT_CMD_TIMEOUT"]) or None
@@ -393,9 +415,11 @@ def _run_output_cmd(conf, pdf):
     except BaseException:
         _stop(proc)
         raise
+    if code < 0:
+        raise ScanError("deliver-uncertain", "OUTPUT_CMD %s was killed by signal %d; it may have delivered "
+                        "the PDF" % (program, -code))
     if code != 0:
-        how = "was killed by signal %d" % -code if code < 0 else "exited with %d" % code
-        raise ScanError("deliver", "OUTPUT_CMD %s %s" % (program, how))
+        raise ScanError("deliver", "OUTPUT_CMD %s exited with %d" % (program, code))
     return program
 
 
@@ -413,9 +437,12 @@ def _stop(proc):
     proc.wait()
 
 
-def _finish_failed(conf, job, error):
+def _finish_failed(conf, job, error, handed_over):
     kind = error.kind if isinstance(error, ScanError) else "exception"
-    state = {"deliver": "deliver-failed", "deliver-uncertain": "deliver-uncertain"}.get(kind, "finish-failed")
+    # once OUTPUT_CMD runs, only its own exit status says that it did not deliver; anything else that
+    # ends it (Ctrl-C) leaves that open
+    state = {"deliver": "deliver-failed", "deliver-uncertain": "deliver-uncertain"}.get(
+        kind, "deliver-uncertain" if handed_over else "finish-failed")
     text = str(error) if isinstance(error, ScanError) else repr(error)
     try:
         if job.source != job.folder:
@@ -445,7 +472,8 @@ def _after_delivery(conf, job, pdf_name, page_count):
     try:
         if float(conf["KEEP_ORIGINALS_DAYS"]) > 0 and job.source == job.folder:
             for name in os.listdir(job.folder):
-                if name.endswith((".trim.jpg", ".pdf", ".partial")):
+                if (name.endswith((".trim.jpg", ".pdf", ".partial"))
+                        and jobs.is_own_file(job.folder, name, job.data)):
                     os.remove(os.path.join(job.folder, name))
             job.save(state="delivered", pdf=pdf_name, pages=page_count)
             kept = os.path.join(root, jobs.KEPT)
@@ -548,6 +576,7 @@ def _finish_job(conf, job, overrides, redeliver):
     if refuse:
         job.release()
         raise ScanError("usage", refuse)
+    job.data["pdfs"] = sorted(jobs.own_pdfs(job.data))      # `--no-output` left one under the old name
     for key, value in overrides.items():
         if value:
             job.data[key] = value

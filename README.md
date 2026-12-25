@@ -126,7 +126,7 @@ in use at that moment), leave the stack where it is: the service tries again by 
     adf-autoscan jobs            list the work folders: stacks not delivered, failed scans, kept originals
     adf-autoscan run             the service: poll every POLL seconds, wait SETTLE seconds, scan, repeat
     adf-autoscan --version
-    adf-autoscan --config FILE ...   use FILE instead of /etc/default/adf-autoscan
+    adf-autoscan --config FILE ...   use FILE instead of /etc/default/adf-autoscan (an error if it is not there)
 
 `adf-autoscan -h` and `adf-autoscan scan -h` list everything. Run them as the service user, so the
 files they make belong to it: `sudo -u adfscan adf-autoscan jobs`.
@@ -179,18 +179,20 @@ For Debian and Raspberry Pi OS. Installs python3-usb, python3-pil and libjpeg-tu
 (group `scanner`), a system user `adfscan`, the program (`/usr/local/bin/adf-autoscan` and its package in
 `/usr/local/lib/adf-autoscan/`), the settings (kept if present) and the systemd unit, then starts the
 service. The udev rule is written for the ES-580W (USB id 04b8:017f): for another model change the id
-there and `USB_ID` in the settings.
+there and `USB_ID` in the settings (an upgrade keeps both).
 
 ## Upgrade
 
     cd es580w-autoscan && git pull && sudo sh install.sh
 
 The installer replaces the program and the unit and keeps `/etc/default/adf-autoscan` as it is: a
-new key is at its default until you add it. The package it replaces is kept beside the new one as
+new key is at its default until you add it. It also keeps a udev rule that you edited, and says so.
+Your own changes to the unit belong in a drop-in (`sudo systemctl edit adf-autoscan`). The package it replaces is kept beside the new one as
 `/usr/local/lib/adf-autoscan/adf_autoscan.old`. A settings file made before version 0.1.0 has
 `BLANK=drop` and `TRIM=yes` in it and keeps them (the installer points this out); change them to
 `keep` and `no` if you want every side kept as it is. On restart the service first finishes the
-stack it is scanning and the PDFs it has queued.
+stack it is scanning and the PDFs it has queued; a stack that is still in the feeder untouched is
+scanned after the start.
 
 Work folders of earlier versions (without a `job.json`) can still be made into a PDF with
 `adf-autoscan finish`; it only reads them and leaves them in place (see "Work folders and recovery").
@@ -222,7 +224,10 @@ with the same name do not get the same file name.
 **A PDF appears in one step and never replaces a file.** It is written under a hidden temporary
 name (`.scan_....pdf.<random>.part`) in `OUTPUT_DIR`, flushed to disk, and then given its final name
 with a hard link, which fails if that name exists. A program watching the folder never sees half a
-PDF, and an existing file is never overwritten. If a file of that name is already there with the
+PDF, and an existing file is never overwritten. A power cut in the middle can leave such a hidden file
+behind. It is only a part of a copy, the sides are still in the work folder: when `finish` has
+delivered that stack, it removes the file. (With no room on the disk for both, delete it yourself
+first.) If a file of that name is already there with the
 same content (a delivery that worked, but the service stopped before it could note it), it counts
 as delivered and no second copy is made; a different file of that name stops the delivery and the
 stack is kept. On a file system without hard links (FAT/exFAT, some network shares) the last step
@@ -235,7 +240,8 @@ work folder is removed afterwards. Any other exit status, or a command that cann
 the stack for a retry. A command still running after `OUTPUT_CMD_TIMEOUT` seconds is stopped,
 together with everything it started (it runs in its own process group: TERM, then KILL 10 seconds
 later). A command that timed out may have delivered the PDF already, so such a stack is not
-delivered again by itself (state `deliver-uncertain`, below). Make the command safe to run twice for
+delivered again by itself (state `deliver-uncertain`, below); the same goes for one that something
+else killed, or that was stopped by Ctrl-C in a `scan` or `finish` by hand. Make the command safe to run twice for
 the same file if you can, and do not let it overwrite files at the other end. The log shows the
 command's exit status but never its arguments, so a token in them does not end up in the log.
 
@@ -284,7 +290,7 @@ shows `pending=` (stacks waiting), `hold=` and `free_mb=`.
 Every stack gets a work folder `WORKDIR/scan-<date>-<time>-<random>/` with its sides (`s0001A.jpg`,
 `s0001B.jpg`, ...), a lock file and `job.json`: the stack's settings (resolution, quality, colour,
 duplex, blank and trim settings, name), the sides that were scanned completely and their sizes, the
-program version and the state. It holds no paths, and nothing about the output or its command.
+program version, the state, and when it was written (date, boot and uptime). It holds no paths, and nothing about the output or its command.
 
 | State | Meaning | What happens |
 |---|---|---|
@@ -293,12 +299,14 @@ program version and the state. It holds no paths, and nothing about the output o
 | `scanned` | waiting for its PDF | kept until delivered |
 | `finish-failed` | the PDF could not be made | kept |
 | `deliver-failed` | the PDF was not delivered | kept |
-| `delivering`, `deliver-uncertain` | stopped while delivering, or `OUTPUT_CMD` timed out: maybe delivered | kept; `finish` asks for `--redeliver` |
+| `delivering`, `deliver-uncertain` | stopped while delivering, or `OUTPUT_CMD` timed out, was killed or was stopped by Ctrl-C: maybe delivered | kept; `finish` asks for `--redeliver` |
 | `delivered` | delivered, sides kept (`KEEP_ORIGINALS_DAYS`) | in `WORKDIR/kept/`, removed after that many days |
 | `kept-pdf` | `scan --no-output`: the PDF is in the folder | kept |
 
-At start the service lists every folder that is waiting for someone (`kind=recover`), and
-`adf-autoscan jobs` lists them at any time. A failed scan or delivery names its folder in the
+At start the service lists every folder that is waiting for someone (`kind=recover`, a warning), and
+`adf-autoscan jobs` lists them at any time. It does not finish them by itself, not even a stack that
+a crash or a power cut left complete (`scanned`): what ended the service while it worked on a stack
+could end it again at every start, and you may have put the paper in a second time. A failed scan or delivery names its folder in the
 `kind=scan result=failed` line, with what to do next. Fix the cause, then:
 
     sudo -u adfscan adf-autoscan finish /var/local/adf-autoscan/scan-20260101-120000-3fa9c2
@@ -319,9 +327,10 @@ side that came back empty or cut short, and names it.
 this holds: it is a folder (not a symlink) directly in `WORKDIR` or `WORKDIR/kept`, its name is a
 work folder name, its `job.json` is valid and names that same folder, nobody holds its lock, and
 every file in it is one the program writes. Then only those files are removed, one by one, and the
-empty folder last. A file you put there, a symlink or a subfolder stops the removal (`kind=cleanup
-result=failed`, a warning): the folder stays as it is, and its state says it was delivered, so it is
-not delivered twice. Remove it yourself once you have looked at it.
+empty folder last. A file you put there (also a PDF under a name that is not the stack's own), a
+symlink or a subfolder stops the removal (`kind=cleanup result=failed`, a warning): the folder stays
+as it is, and its state says it was delivered, so it is not delivered twice. Remove it yourself once
+you have looked at it.
 
 **Any other folder** given to `finish` (a work folder of an earlier version, a copy, a folder of
 your own with `s0001A.jpg` files in it) is only read: the PDF is made and delivered, and the folder
@@ -333,10 +342,14 @@ scanner's sides of a delivered stack (as scanned, before any trim) are moved to 
 instead of being removed, and removed after that many days. This lets you check, for a while, that
 `BLANK=drop` and `TRIM=yes` did not lose anything. It takes the full size of every stack (above) on
 the Pi's card for those days, and it is a second copy of personal papers outside your archive.
-Folders in `kept/` are never delivered again by the service; `finish` only reads them.
+Folders in `kept/` are never delivered again by the service; `finish` only reads them. A file of your
+own in the work folder moves along to `kept/`, and that folder is then never removed by the program
+(`kind=prune result=failed`, a warning once a day).
 
-The clean-up of old folders runs at start and once a day (`kind=prune removed=N`). It never touches
-a stack that is waiting for delivery.
+The clean-up of old folders runs at start, once a day, and when the system clock was set (`kind=prune
+removed=N`). It never touches a stack that is waiting for delivery. The days are counted by the uptime
+as long as the machine stays on: a Raspberry Pi has no battery for its clock, starts with an old time
+and gets the right one from the network, and such a jump must not make a scan of today look old.
 
 ## Troubleshooting
 

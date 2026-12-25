@@ -2,6 +2,7 @@
 # Copyright (C) 2026 philymaniz
 """The command line: adf-autoscan probe | scan | finish | jobs | run."""
 import argparse
+import os
 import sys
 
 from . import TAG, __version__, config, daemon, esci2, jobs, journal
@@ -23,7 +24,8 @@ Examples: adf-autoscan probe -v; adf-autoscan scan --keep-blank receipts; adf-au
 
 def _name(text):
     """A word for the PDF's file name: letters, digits, '-' and '_', at most 40 characters."""
-    if text.startswith("-") or not text.replace("-", "").replace("_", "").isalnum() or len(text) > 40:
+    if (text.startswith("-") or not text.isascii() or not text.replace("-", "").replace("_", "").isalnum()
+            or len(text) > 40):
         raise argparse.ArgumentTypeError("bad name %r (letters, digits, - and _, at most 40)" % text)
     return text
 
@@ -32,8 +34,7 @@ def parser():
     p = argparse.ArgumentParser(prog=TAG, description=DESCRIPTION, epilog=EPILOG, allow_abbrev=False,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version="%s %s" % (TAG, __version__))
-    p.add_argument("--config", metavar="FILE", default=config.CONF,
-                   help="settings file (default %(default)s)")
+    p.add_argument("--config", metavar="FILE", help="settings file, which must exist (default %s)" % config.CONF)
     commands = p.add_subparsers(dest="command", metavar="probe | scan | finish | jobs | run")
     verbose = argparse.ArgumentParser(add_help=False)
     verbose.add_argument("-v", action="store_true", dest="verbose", help="print the log lines too")
@@ -74,16 +75,18 @@ def parser():
 
 def main(argv):
     p = parser()
-    if not argv:
+    args = p.parse_args(argv)
+    if not args.command:
         p.print_help()
         return 2
-    args = p.parse_args(argv)
     journal.verbose = args.verbose
     try:
-        config.CONF = args.config
-        conf = config.load(args.config)
+        if args.config is not None:
+            config.CONF = args.config
+            os.stat(args.config)            # no settings file means the defaults, but not when one was named
+        conf = config.load(config.CONF)
         config.validate(conf)
-    except config.ConfigError as e:
+    except (config.ConfigError, OSError) as e:
         print("%s: %s" % (TAG, e), file=sys.stderr)
         return 2
 
@@ -139,8 +142,4 @@ def main(argv):
             print("%s: no work folders in %s" % (TAG, conf["WORKDIR"]))
         return 0
 
-    if args.command == "run":
-        return daemon.run(conf)
-
-    p.print_help()
-    return 2
+    return daemon.run(conf)

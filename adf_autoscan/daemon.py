@@ -94,13 +94,15 @@ class Watcher:
     A scan that failed before the first sheet moved (the cover was open, the scanner was switched
     off or in use for a moment) needs none of that: the same stack is tried again at the next poll.
     While holding, the feeder is looked at every HOLD_POLL seconds instead of every POLL: somebody
-    who takes a jammed stack out and puts it straight back leaves the feeder empty only briefly."""
+    who takes a jammed stack out and puts it straight back leaves the feeder empty only briefly.
+    `stopping()` true means the service is asked to stop: no new stack is started."""
 
-    def __init__(self, conf, sleep=time.sleep, finish=None, backlog=None):
+    def __init__(self, conf, sleep=time.sleep, finish=None, backlog=None, stopping=None):
         self.conf = conf
         self.sleep = sleep
         self.finish = finish or (lambda job: finish_logged(conf, job))
         self.backlog = backlog or (lambda: (0, 0))
+        self.stopping = stopping or (lambda: False)
         self.settle = float(conf["SETTLE"])
         self.state = None               # the last state logged
         self.wait_empty = False         # holding after a failed scan
@@ -164,11 +166,11 @@ class Watcher:
                     self.wait_empty = True
                     log("warn", "kind=wait reason=interrupted text='the last scan stopped part way, this may be the "
                         "rest of its stack' todo='take all paper out, then put the whole stack in'")
-                while state == esci2.PAPER and not self.wait_empty:
+                while state == esci2.PAPER and not self.wait_empty and not self.stopping():
                     self.sleep(self.settle)
                     state, text = esci2.probe(self.conf)
-                    if state != esci2.PAPER:
-                        break                                   # taken out again
+                    if state != esci2.PAPER or self.stopping():
+                        break                                   # taken out again, or for the next start
                     if not self._scan() or self._hold():
                         break                                   # the lock is let go meanwhile
                     state, text = esci2.probe(self.conf)        # the next stack may be in already
@@ -267,13 +269,15 @@ def run(conf):
     except OSError as e:
         log("warn", "kind=recover result=failed text=%s" % shlex.quote(repr(e)))
     finisher = Finisher(conf)
-    watcher = Watcher(conf, finish=finisher.put, backlog=finisher.backlog)
+    watcher = Watcher(conf, finish=finisher.put, backlog=finisher.backlog, stopping=lambda: stop["now"])
     last_alive = time.monotonic()
-    last_prune = None
+    last_prune, offset = None, 0
     try:
         while not stop["now"]:
-            if last_prune is None or time.monotonic() - last_prune >= 86400:     # at start, then daily
-                last_prune = time.monotonic()
+            # at start, then daily; and when the clock was set, for the age of what failed before that
+            if (last_prune is None or time.monotonic() - last_prune >= 86400
+                    or abs(jobs.clock_offset() - offset) > jobs.CLOCK_STEP):
+                last_prune, offset = time.monotonic(), jobs.clock_offset()
                 try:
                     jobs.prune(conf)
                 except Exception as e:

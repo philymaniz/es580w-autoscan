@@ -5,6 +5,45 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version itself is written in one place only:
 `adf_autoscan/__init__.py` (`adf-autoscan --version`).
 
+## [0.2.2] - 2026-12-25
+
+### Fixed
+
+- Ctrl-C in a `scan` or `finish` by hand while `OUTPUT_CMD` was running was recorded as
+  `finish-failed`, although the command may have delivered the PDF already, so the next `finish`
+  delivered it a second time. It is now `deliver-uncertain`, as after a timeout: look whether the PDF
+  arrived, and use `--redeliver` if it did not.
+- With `KEEP_ORIGINALS_DAYS`, every file in the work folder that ended in `.pdf`, `.trim.jpg` or
+  `.partial` was deleted after the delivery, also one you had put there. Without it, a PDF of yours
+  was deleted when its name looked like one of this program (`scan_<date>-<time>-<random>_signed.pdf`,
+  for example). Only files the program made itself are deleted now. A folder that holds anything else
+  stays, with a warning in the log.
+- A failed scan could be removed long before `KEEP_FAILED_DAYS` when the system clock was set forward,
+  as on a Raspberry Pi that was off for some weeks and got the right time only after the scan. The age
+  now goes by the uptime (`boot` in `job.json`), and the date of the folder's manifest is corrected
+  when the clock was set. The same goes for `KEEP_ORIGINALS_DAYS`.
+- `nan` and `inf` passed for numbers in the settings file; with `KEEP_FAILED_DAYS=nan` every failed
+  scan was removed at once. They are refused at start now, like any other bad value (for ever is `0`).
+- `--config FILE` with a file that does not exist went on with the built-in defaults, and so with
+  another `WORKDIR` and output than you meant. It is an error now (exit 2). A missing
+  `/etc/default/adf-autoscan` still means the defaults.
+- `--config FILE` without a command ended in a Python traceback; it prints the help.
+- A name with letters outside a-z (`reçu`) was accepted: `scan` then failed with an unclear message,
+  and `finish` wrote it into `job.json`, which made that file invalid. It is refused with the other bad
+  names.
+- A service that was told to stop still started to scan a stack that had just been put in, and went on
+  with the next one as long as there was paper. It now finishes the stack it is scanning and leaves the
+  rest in the feeder for the next start.
+- A power cut (or a kill) while the PDF was written left a hidden `.scan_....part` in `OUTPUT_DIR` for
+  good, up to the size of the whole stack. The next `finish` of that stack removes it.
+- `systemctl stop` or `restart` also stopped an `OUTPUT_CMD` that was running, in the middle of its work,
+  and the stack became `deliver-failed`. The unit has `KillMode=mixed` now: only the service gets the
+  signal, and it waits for the command as it always did for the scan.
+- An `OUTPUT_CMD` killed by a signal (no memory left, for example) may have delivered the PDF before
+  that, but a plain `finish` ran it again. It is `deliver-uncertain` now, like one that timed out.
+- `install.sh` overwrote a udev rule that was edited for another scanner, which could then not be opened
+  after an upgrade. An edited rule is kept, with a note.
+
 ## [0.2.1] - 2026-12-25
 
 ### Fixed
