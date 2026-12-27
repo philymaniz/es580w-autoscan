@@ -5,6 +5,14 @@ All notable changes to this project are written down here. The format follows
 [Semantic Versioning](https://semver.org/). The version itself is written in one place only:
 `adf_autoscan/__init__.py` (`adf-autoscan --version`).
 
+## [0.2.3] - 2026-12-27
+
+### Fixed
+
+- Every scan failed with "image block without a side" in 0.2.0 to 0.2.2: while the paper is on its way, and between
+  sides, the ES-580W answers a request for image data with an empty reply, and that was taken for an error. The scan
+  asks again now, for up to a minute.
+
 ## [0.2.2] - 2026-12-25
 
 ### Fixed

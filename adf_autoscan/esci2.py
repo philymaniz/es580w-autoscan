@@ -24,6 +24,7 @@ A token is "#", a 3-letter name and a value up to the next "#". Numbers in value
 d + 3 decimal digits, i + 7 decimal digits (may carry a minus sign), x or h + 3 hex digits.
 """
 import os
+import time
 
 EP_OUT, EP_IN = 0x01, 0x82          # bulk endpoints of interface 0 (lsusb -v)
 INTERFACE = 0
@@ -33,6 +34,9 @@ BUFFER = 1048576                     # the largest image block we ask for (BSZ);
                                      # more than this is refused
 TIMEOUT = 5000                       # ms for a request and its reply
 IMG_TIMEOUT = 60000                  # ms for an image block (the paper is moving)
+
+IDLE_WAIT = 0.05                     # s between two requests while the scanner has nothing to send yet
+IDLE_LIMIT = 60                      # s it may go on like that
 
 # probe() states; the numbers are the exit codes of `adf-autoscan probe`
 PAPER, EMPTY, COVER_OPEN, ABSENT, ERROR = 0, 1, 2, 3, 4
@@ -269,6 +273,7 @@ class Scanner:
 
         open_sides = {}             # side letter -> (file, path, sheet)
         started = {"A": 0, "B": 0}  # sides begun so far, per letter: the sheet number
+        idle_since = None
         try:
             while True:
                 found, data = self._exchange(b"IMG ", timeout=IMG_TIMEOUT)
@@ -280,6 +285,14 @@ class Scanner:
                     if open_sides:
                         raise ScanError("protocol", "feeder empty in the middle of a side")
                     break                               # the feeder ran out: the stack is done
+                if not found and not data:
+                    # nothing to send yet: before each side, until the paper is there
+                    idle_since = idle_since or time.monotonic()
+                    if time.monotonic() - idle_since > IDLE_LIMIT:
+                        raise ScanError("protocol", "no image data for %d s" % IDLE_LIMIT)
+                    time.sleep(IDLE_WAIT)
+                    continue
+                idle_since = None
                 kind = values.get("typ", "")
                 if kind not in ("IMGA", "IMGB"):
                     raise ScanError("protocol", "image block without a side (typ %r)" % kind)

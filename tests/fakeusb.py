@@ -144,6 +144,8 @@ class FakeScanner:
         """Yield the reply (header and data) to each IMG request."""
         index = -1
         while self.sheets:
+            for _ in range(2):              # nothing to send yet, as the ES-580W answers while the paper is on its way
+                yield [header(b"IMG ")]
             sides, index = self.sheets.pop(0), index + 1
             if self.fail_at and self.fail_at[0] == index:
                 yield [header(b"IMG ", b"#err" + self.fail_at[1])]
